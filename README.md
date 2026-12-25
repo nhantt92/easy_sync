@@ -5,7 +5,7 @@ Thư viện C99 đồng bộ nhật ký từ node về gateway qua Modbus RTU tr
 - Đặc tả: `docs/Easy_Sync_SPEC_v0.4.md`
 - Frame mẫu: `vectors/easy_sync_vectors_v0.4.json`
 
-Trạng thái: 0.1.0, mới có codec thanh ghi (`wire.h`, `wire.c`). Chưa có node, master và các adapter.
+Trạng thái: 0.1.0, có codec thanh ghi (`wire.h`, `wire.c`) và lõi node (`node.h`, `node.c`). Chưa có master và các adapter; backend RAM trong `tests/` chỉ để test.
 
 Chạy test trên PC (cần CMake và GCC hoặc Clang):
 
@@ -15,6 +15,16 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-Fuzz lâu hơn hoặc với seed khác: `build/fuzz_wire <số lần> <seed>`.
+Chạy lâu hơn hoặc với seed khác:
+
+```sh
+build/fuzz_wire <số lần> <seed>
+build/fuzz_node <số lần> <seed>
+build/test_node_power random <số seed> <seed đầu>
+build/test_node_power points <phần> <tổng số phần>   # cắt điện tại mọi điểm
+build/test_node_power last 0 1                       # record cuối luôn đọc lại được
+```
+
+Thêm backend lưu trữ mới: viết lại `tests/store_fixture.h` cho backend đó rồi chạy cùng bộ test.
 
 Khi đưa vào firmware, chỉ biên dịch `src/` và các adapter cần dùng. Không biên dịch `tests/`.

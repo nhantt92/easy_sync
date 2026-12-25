@@ -71,6 +71,8 @@ Khóa duy nhất tại gateway: `(device_id, journal_id, seq)`.
 
 `seq` liên tục trong điều kiện bình thường. Ngoại lệ duy nhất là khoảng mất do sàn `seq` ở mục 5.4.
 
+`journal_id = 0` trong STATUS không phải một định danh. Nó có nghĩa là **nhật ký chưa mở được**: chip hỏng, nhật ký lạ, hoặc đang chờ xác nhận mất nhật ký. Khi đó `oldest_seq`, `newest_seq`, `acked_seq` đều bằng 0 và flag bit 0 bật, kể cả khi node còn biết ID cũ.
+
 ## 4. Giao thức
 
 ### 4.1 Quy ước
@@ -78,7 +80,7 @@ Khóa duy nhất tại gateway: `(device_id, journal_id, seq)`.
 - Chỉ dùng function `0x03` và `0x10`, unicast. Capability `0x17` luôn bằng 0.
 - Địa chỉ là offset PDU bắt đầu từ 0. Số nhiều word gửi word cao trước, byte cao trước.
 - Payload là chuỗi byte: byte chẵn ở byte cao của word. Tổng byte lẻ thì thêm một byte 0 ở cuối lô.
-- Bit chưa định nghĩa và `reserved` gửi bằng 0.
+- Bit chưa định nghĩa và `reserved` gửi bằng 0. Bên nhận STATUS và FAST_STATUS bỏ qua các bit này, không coi là lỗi. Riêng COMMAND có bit lạ thì bị từ chối theo mục 4.4.
 
 ### 4.2 Bản đồ thanh ghi
 
@@ -94,6 +96,7 @@ Khóa duy nhất tại gateway: `(device_id, journal_id, seq)`.
 - `magic = 0x4553`, `version = 0x0004`.
 - `capabilities`: bit 0 = 0x17 (luôn 0), bit 1 = FAST_STATUS (luôn 1 trong v0.4).
 - `flags` của STATUS và FAST_STATUS: bit 0 lỗi lưu trữ, bit 1 sắp đầy, bit 2 đầy, bit 3 có khoảng `seq` bị mất.
+- Bit 3 bật khi còn khoảng mất nằm sau `acked_seq`, và tắt khi ACK đã vượt qua khoảng đó.
 - `free_records_estimate = 0xFFFFFFFF` khi chưa biết.
 - `journal_cookie` = CRC-32/ISO-HDLC của 16 byte `device_id || journal_id`, big-endian. Cookie chỉ để phát hiện thay đổi, không dùng làm định danh.
 - `record_bytes` từ 1 đến 202. `max_records ≤ floor(202 / record_bytes)`.
@@ -108,19 +111,23 @@ Cờ COMMAND: bit 0 = `HAS_ACK`.
 | FETCH + ACK | Như FETCH, `HAS_ACK = 1`, `start_seq > ack_through` |
 | ACK-only | `HAS_ACK = 1`, `max_records = 0`, `start_seq = 0` |
 
-Token là cặp `(gateway_epoch, request_id)`. `gateway_epoch` khác 0, mới sau mỗi lần gateway khởi động và lấy từ bộ đếm bền trong DB. `request_id` tăng trong phiên; sắp tràn thì mở epoch mới.
+Token là cặp `(gateway_epoch, request_id)`. `gateway_epoch` khác 0, mới sau mỗi lần gateway khởi động và lấy từ bộ đếm bền trong DB. `request_id` tăng trong phiên; sắp tràn thì mở epoch mới. `gateway_epoch = 0` là lệnh sai, vì trùng với RESULT lúc IDLE. `request_id = 0` là giá trị hợp lệ.
 
 Node xử lý COMMAND theo đúng thứ tự:
 
-1. Kiểm tra tĩnh theo mục 4.4. Không đạt thì trả exception, không đổi RESULT.
-2. Token và nội dung giống hệt lệnh đang giữ: trả echo, không làm lại.
+1. Kiểm tra tĩnh theo mục 4.4. Không đạt thì trả exception, không đổi RESULT. Bước này không xét `device_id` và `journal_id`, kể cả khi bằng 0; việc đó thuộc bước 5.
+2. Token và nội dung giống hệt lệnh đang giữ: trả echo, không làm lại. Cùng token nhưng khác nội dung: exception 0x03, kể cả khi đang BUSY.
 3. Đang BUSY với lệnh khác: exception 0x06.
-4. Nhận lệnh: đặt RESULT thành token mới + BUSY trong cùng một vùng khóa, rồi trả echo.
-5. Worker xử lý ngoài callback: sai `device_id` hoặc `journal_id` thì WRONG_TARGET, không có tác dụng phụ.
+4. Nhận lệnh: đặt RESULT thành token mới + BUSY trong cùng một vùng khóa, rồi trả echo. RESULT lúc BUSY mang định danh của lệnh; `acked_seq` là mốc hiện tại, hoặc 0 nếu lệnh sai đích.
+5. Worker xử lý ngoài callback: sai `device_id` hoặc `journal_id` thì WRONG_TARGET, không có tác dụng phụ. Khi nhật ký chưa mở được, mọi COMMAND đều WRONG_TARGET, gồm cả lệnh có `journal_id = 0`.
 6. Có ACK: `ack_through > newest_seq` thì BAD_REQUEST. Lớn hơn `acked_seq` thì ghi bền rồi mới cập nhật. Nhỏ hơn hoặc bằng thì bỏ qua, không báo lỗi.
 7. Có FETCH: đọc và kiểm tra từng record, dừng trước record lỗi, rồi công bố toàn bộ RESULT trong một vùng khóa.
 
 ACK thành công nhưng FETCH lỗi thì RESULT vẫn mang `acked_seq` mới.
+
+Ghi bền ACK thất bại thì trả STORAGE_ERROR với `first_seq = 0`, `acked_seq` giữ mốc cũ, và không làm phần FETCH.
+
+Khi lệnh BUSY lâu, ví dụ worker đang chạy `maintain`, STATUS, FAST_STATUS và RESULT vẫn đọc được bình thường.
 
 ### 4.4 Quy tắc trả lời, không có lựa chọn khác
 
@@ -131,7 +138,7 @@ ACK thành công nhưng FETCH lỗi thì RESULT vẫn mang `acked_seq` mới.
 | 0x03 bất kỳ địa chỉ hoặc độ dài khác trong 0x5000–0x5FFF, gồm cả COMMAND | Exception 0x02 |
 | 0x10 không bắt đầu tại 0x5100 | Exception 0x02 |
 | 0x10 tại 0x5100, khác 24 word | Exception 0x03 |
-| COMMAND có bit lạ, sai điều kiện mục 4.3, hoặc `max_records` quá giới hạn | Exception 0x03 |
+| COMMAND có bit lạ, `gateway_epoch = 0`, sai điều kiện mục 4.3, hoặc `max_records` quá giới hạn | Exception 0x03 |
 | Token đang giữ nhưng nội dung khác | Exception 0x03 |
 | COMMAND mới khi đang BUSY | Exception 0x06 |
 | Bất kỳ yêu cầu nào khi node còn đang phục hồi nhật ký lúc khởi động | Exception 0x06 |
@@ -148,11 +155,11 @@ ACK thành công nhưng FETCH lỗi thì RESULT vẫn mang `acked_seq` mới.
 | 3 | GAP | 0 | `seq` kế tiếp đọc được, 0 nếu không có |
 | 4 | WRONG_TARGET | 0 | 0; `acked_seq = 0`, định danh lấy từ COMMAND |
 | 5 | BAD_REQUEST | 0 | 0 |
-| 6 | STORAGE_ERROR | 0 | `seq` kế tiếp đọc được, 0 nếu không có |
+| 6 | STORAGE_ERROR | 0 | `seq` kế tiếp đọc được, 0 nếu không có hoặc nếu lỗi khi ghi bền ACK |
 | 7 | IDLE | 0 | 0; mọi trường khác bằng 0 |
 
 - NO_DATA: `start_seq > newest_seq`.
-- GAP: `start_seq` thuộc vùng đã thu hồi.
+- GAP: `start_seq` thuộc vùng đã thu hồi, tức là nằm trước vùng còn giữ **và** `≤ acked_seq`.
 - STORAGE_ERROR: `start_seq` thuộc vùng còn giữ nhưng record hỏng, hoặc thuộc khoảng mất ở mục 5.4.
 - Lô OK được phép ngắn hơn `max_records`. Khi gặp record lỗi giữa lô, chỉ trả phần liên tục phía trước.
 
@@ -172,12 +179,18 @@ void easy_sync_node_set_app_state(easy_sync_node_t *n, uint16_t state);
 - `read_regs` và `write_regs` trả 0 hoặc mã exception Modbus. Chúng chỉ chép RAM, không chạm flash, không chờ.
 - `node_step` và `node_append` chạy ở **một** worker duy nhất.
 - `cfg` có hook `lock/unlock` bắt buộc để bảo vệ snapshot. Vùng khóa chỉ chép dữ liệu, không gọi storage.
+- `cfg` có hook tùy chọn `on_committed(seq)`. Thứ tự bắt buộc: ghi bền → hook → công bố `newest_seq`. Hook chạy trong worker, ngoài vùng khóa. Hook chỉ được ghi vùng nhanh như backup SRAM; không chạm flash, không gọi ngược vào node. Node cũng gọi hook khi mở nhật ký mà thấy `newest_seq` lớn hơn mốc đã báo.
+- `node_init` chỉ dùng RAM. Nên bật Modbus trước rồi mới mở nhật ký; trong lúc đó node trả 0x06.
 
 ### 5.2 Hợp đồng lưu trữ
 
 `append`, `read(seq)`, `next_readable(seq)`, `get_status`, `persist_ack`, `maintain`.
 
-- `append` chỉ trả thành công khi record đọc lại đúng và đã có dấu commit.
+- `append` chỉ trả thành công khi record đọc lại đúng và đã có dấu commit. Trả lỗi thường thì record chắc chắn không tồn tại.
+- Nếu không chắc record có tồn tại hay không, `append` trả UNSURE và backend khóa mọi `append` cho tới khi nhật ký được mở lại. Mở lại được mà không cần reset MCU; trong lúc đó node vẫn trả lời Modbus bằng trạng thái đã công bố gần nhất.
+- Sau UNSURE, hoặc sau khi mất điện lúc đang `append`, ứng dụng phải mở nhật ký và so với record cuối **trước khi chạy `maintain`** và trước khi ghi lại cùng dữ liệu.
+- `append` và `maintain` **không bao giờ thu hồi record có `seq = newest_seq`**, kể cả khi đã ACK, để ứng dụng luôn đọc lại được record cuối sau khi khởi động. Vì vậy, không đọc được record cuối nghĩa là record đó hỏng hoặc bị mất, không phải đã thu hồi.
+- Backend cấp `seq`. `get_status` chỉ đọc RAM.
 - `maintain` làm việc chậm như xóa sector trước. Ứng dụng quyết định khi nào được gọi.
 
 ### 5.3 Backend `nor_ring`
@@ -202,7 +215,7 @@ Quy tắc ghi:
 4. Slot ghi dở là slot chết: ghi commit = 0 và bỏ qua. **`seq` đó dùng lại cho slot vật lý kế tiếp**, nên `seq` vẫn liên tục.
 5. Vì có slot chết, tìm record bằng `first_seq` của sector rồi quét `seq` trong sector. Không tính vị trí bằng phép chia.
 6. Trước khi xóa sector đang dùng, ghi commit của header về 0. Nếu mất điện giữa lúc xóa, sector không bị hiểu nhầm là còn hợp lệ.
-7. Chỉ xóa sector khi mọi record trong đó có `seq ≤ acked_seq`.
+7. Chỉ xóa sector khi mọi record trong đó có `seq ≤ acked_seq` và không chứa `newest_seq` (mục 5.2).
 8. Luôn cố giữ một sector đã xóa sẵn. Hết chỗ thì `append` trả lỗi đầy và giữ nguyên dữ liệu.
 
 Sector có header `device_id` khác thiết bị hiện tại là nhật ký lạ: báo lỗi, không ghi, không xóa.
@@ -218,9 +231,13 @@ Khi khởi động:
 
 `high_water` là `newest_seq` gần nhất do ứng dụng giữ ngoài flash, ví dụ backup SRAM. Không có thì bằng 0.
 
+`high_water` phải được lưu **kèm `journal_id`** của nhật ký sinh ra nó, và chỉ dùng làm sàn khi `journal_id` khớp với nhật ký đang mở. Ứng dụng giữ nhiều mốc như vậy thì lấy mốc lớn nhất trong các mốc khớp. Ứng dụng biết `journal_id` từ lúc mở nhật ký, nên `on_committed` không cần truyền thêm.
+
 Nếu `newest_seq` tính được lớn hơn số quét được, khoảng giữa là dữ liệu đã mất: đặt flag bit 3, ghi sự kiện, và append tiếp từ `newest_seq + 1`. FETCH vào khoảng đó trả STORAGE_ERROR.
 
-Log trống nhưng `high_water > 0` có thể là flash bị thay hoặc đọc lỗi. Dừng append và chờ kỹ thuật viên xác nhận. Khi được xác nhận, giữ `journal_id` cũ và áp dụng sàn `seq`.
+Log trống nhưng `high_water > 0` có thể là flash bị thay hoặc đọc lỗi. Dừng append và chờ kỹ thuật viên xác nhận. Khi được xác nhận, giữ `journal_id` cũ và áp dụng sàn `seq`. Nếu flash trống tới mức không còn `journal_id` để so thì `high_water` với `journal_id` bất kỳ vẫn là dấu vết nhật ký cũ: vẫn dừng và chờ, không bỏ qua mốc đó để tạo nhật ký mới.
+
+Nếu bản ghi ACK bền bị mất, `acked_seq` về mốc cũ hơn hoặc 0. **Không suy `acked_seq` từ `oldest_seq`.** Node chờ gateway gửi lại ACK và chưa thu hồi thêm sector nào cho tới lúc đó. Trong thời gian này, vùng đã thu hồi không phân biệt được với vùng bị mất, nên bit 3 có thể bật và FETCH vào vùng đó trả STORAGE_ERROR.
 
 Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nhật ký cũ, hoặc khi kỹ thuật viên yêu cầu.
 
@@ -231,6 +248,7 @@ Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nh�
 | Trạng thái | Việc làm |
 |---|---|
 | DISCOVER | Đọc STATUS, kiểm tra magic, version, schema, `record_bytes`, định danh |
+| STORAGE_FAULT | `journal_id = 0`: chỉ cảnh báo lỗi lưu trữ. Không gửi COMMAND, không tạo cursor, không coi là nhật ký mới hay mất dữ liệu. Tiếp tục đọc STATUS |
 | UNBOUND | `device_id` khác cấu hình: cảnh báo, không gửi COMMAND, chờ người vận hành gắn lại |
 | IDLE | Đọc FAST_STATUS định kỳ |
 | WAIT_RESULT | Đã gửi COMMAND, chờ đọc RESULT |
@@ -251,7 +269,7 @@ Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nh�
 
 ### 6.3 Kiểm tra và commit
 
-1. Kiểm tra token, định danh, mã, số lượng, `first_seq`, độ dài.
+1. Kiểm tra token, định danh, mã, số lượng, `first_seq`, độ dài. Bộ giải mã RESULT chỉ kiểm tra độ dài và số lượng record; đối chiếu với lệnh đã gửi và với bảng mục 4.5 là việc của master.
 2. Gọi hook `validate_record` của profile cho từng record. Record sai CRC32 thì không commit, đọc lại tối đa 3 lần rồi coi là STORAGE_ERROR tại `seq` đó.
 3. Trong một transaction: ghi record, tính lại cursor liên tục, lưu cursor.
 4. Trùng khóa và giống nội dung: bỏ qua. Trùng khóa nhưng khác nội dung: dừng node, báo `CONFLICT`, không ACK.
@@ -261,7 +279,9 @@ SQLite dùng WAL và `synchronous=FULL`. `seq`, `device_id`, `journal_id` lưu b
 
 ### 6.4 Khoảng thiếu
 
-Khi gặp GAP hoặc STORAGE_ERROR:
+STORAGE_ERROR cho lệnh có ACK mà `acked_seq < ack_through` là lỗi ghi ACK. Gateway thử lại sau, cảnh báo lỗi lưu trữ và **không mở khoảng thiếu**.
+
+Các trường hợp GAP hoặc STORAGE_ERROR còn lại:
 
 1. Ghi một dòng `open_gap(from, to, reason)`. `to = first_seq - 1` nếu node có báo record kế tiếp, ngược lại `to = from`.
 2. Cảnh báo người vận hành.
@@ -273,7 +293,7 @@ STORAGE_ERROR được thử lại ít nhất 3 lần, cách nhau tối thiểu 
 ### 6.5 Bất nhất
 
 - `cursor > newest_seq` trong cùng `journal_id`: dừng ACK, cảnh báo, chờ đối soát.
-- `journal_id` mới: cursor bắt đầu từ 0. Nếu nhật ký cũ còn phần chưa tải thì cảnh báo mất dữ liệu.
+- `journal_id` mới và khác 0: cursor bắt đầu từ 0. Nếu nhật ký cũ còn phần chưa tải thì cảnh báo mất dữ liệu.
 - Hai địa chỉ trả cùng `device_id`: cảnh báo cấu hình.
 
 ## 7. Lập lịch và sức khỏe bus
