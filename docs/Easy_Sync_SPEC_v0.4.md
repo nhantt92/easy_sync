@@ -1,0 +1,338 @@
+# Easy_Sync by EasyConnect
+
+**Đặc tả triển khai v0.4 · 25/12/2026 · Wire version 0x0004**
+
+Easy_Sync là thư viện C99 đồng bộ nhật ký có thứ tự từ node về gateway qua Modbus RTU trên RS-485. Tài liệu này thay thế v0.3 và là nguồn yêu cầu chính của thư viện. Nội dung riêng của từng sản phẩm, ví dụ trụ bơm, nằm ở repo của sản phẩm đó.
+
+## 0. Thay đổi so với v0.3
+
+| Mục | v0.4 |
+|---|---|
+| Record hỏng hoặc bị mất | Có `resolve_gap` do người vận hành duyệt, không kẹt vĩnh viễn |
+| Kết quả GAP và STORAGE_ERROR | `first_seq` báo record kế tiếp còn đọc được |
+| Node vừa khởi động, chưa có lệnh | RESULT trả mã mới 7 IDLE |
+| Quy tắc exception | Mỗi trường hợp chỉ có một cách trả lời (mục 4.4) |
+| CRC đầu cuối | Record có CRC32 trong payload, gateway kiểm tra trước khi commit |
+| Mất phần cuối nhật ký | Không cấp lại `seq` cũ, dùng sàn `seq` (mục 5.4) |
+| Đọc RESULT khi BUSY | Chỉ đọc header 24 word |
+| Backend chính trên STM32 | `nor_ring`; littlefs không thuộc phạm vi v0.4 |
+| Stack Modbus trên STM32 | nanoMODBUS |
+| Sức khỏe bus | Thuộc lõi master (mục 7) |
+| Phạm vi | Chỉ STM32 và gateway Linux. ESP32, Windows để sau |
+
+Wire v0.4 không tương thích v0.3. Master từ chối gửi COMMAND nếu magic hoặc version khác.
+
+## 1. Nguyên tắc bất biến
+
+1. Node chỉ công bố một `seq` sau khi record đã ghi bền.
+2. Đọc không làm thay đổi hay xóa dữ liệu. Gửi lại cùng một lệnh là an toàn.
+3. Gateway chỉ ACK mốc đã commit bền xuống đĩa.
+4. Node chỉ báo `acked_seq` mới sau khi mốc đó đã ghi bền.
+5. Node không thu hồi record chưa ACK.
+6. Một `seq` đã từng cấp trong một nhật ký thì không bao giờ cấp lại cho nội dung khác.
+7. Không bên nào tự nhảy qua khoảng thiếu. Chỉ người vận hành được duyệt việc bỏ qua.
+
+## 2. Phạm vi và cấu trúc
+
+```text
+easy_sync/                 ← repo riêng, gắn vào dự án bằng git submodule
+  include/easy_sync/   easy_sync_config.h  wire.h  node.h  master.h
+  src/                 wire.c  node.c  master.c
+  adapters/nanomodbus/ Nối node core với nanoMODBUS
+  adapters/nor_ring/   Nhật ký trên SPI NOR
+  tests/               Test chạy trên PC
+  vectors/             easy_sync_vectors_v0.4.json
+  docs/                Đặc tả này
+  CLAUDE.md            Quy tắc cho Claude Code khi sửa thư viện
+  CMakeLists.txt  LICENSE  CHANGELOG.md  README.md
+```
+
+- Core không phụ thuộc HAL, RTOS, nanoMODBUS, SQLite và không dùng `malloc`.
+- Mọi context và buffer do bên gọi cấp.
+- Tên hàm công khai dùng tiền tố `easy_sync_`.
+- Có macro `EASY_SYNC_DISABLE_NODE` và `EASY_SYNC_DISABLE_MASTER`.
+- Phiên bản thư viện theo semver, tách khỏi wire version.
+- Không ép buffer thanh ghi thành struct C. Mã hóa và giải mã từng trường.
+- Lõi không chứa khái niệm nào của trụ bơm.
+
+## 3. Định danh
+
+| Trường | Kiểu | Quy tắc |
+|---|---|---|
+| `device_id` | u64 | Do ứng dụng cấp, khác 0, không đổi khi đổi địa chỉ hay cổng |
+| `journal_id` | u64 | Số ngẫu nhiên khác 0, tạo khi khởi tạo nhật ký mới, giữ qua reboot |
+| `seq` | u64 | Bắt đầu từ 1, tăng 1 cho mỗi record |
+| `newest_seq` | u64 | `seq` cao nhất từng cấp và ghi bền; 0 nếu chưa có |
+| `oldest_seq` | u64 | Record cũ nhất còn đọc được; 0 nếu không còn record |
+| `acked_seq` | u64 | Mốc ACK cộng dồn đã ghi bền; chỉ tăng |
+| `cursor` | u64 | Phía gateway: mốc liên tục cao nhất đã commit hoặc đã được duyệt bỏ qua |
+
+Khóa duy nhất tại gateway: `(device_id, journal_id, seq)`.
+
+`seq` liên tục trong điều kiện bình thường. Ngoại lệ duy nhất là khoảng mất do sàn `seq` ở mục 5.4.
+
+## 4. Giao thức
+
+### 4.1 Quy ước
+
+- Chỉ dùng function `0x03` và `0x10`, unicast. Capability `0x17` luôn bằng 0.
+- Địa chỉ là offset PDU bắt đầu từ 0. Số nhiều word gửi word cao trước, byte cao trước.
+- Payload là chuỗi byte: byte chẵn ở byte cao của word. Tổng byte lẻ thì thêm một byte 0 ở cuối lô.
+- Bit chưa định nghĩa và `reserved` gửi bằng 0.
+
+### 4.2 Bản đồ thanh ghi
+
+| Vùng | Base | Word | Trường theo thứ tự (số word) |
+|---|---:|---:|---|
+| STATUS | 0x5000 | 29 | magic (1), version (1), capabilities (1), device_id (4), journal_id (4), oldest_seq (4), newest_seq (4), acked_seq (4), schema_id (1), record_bytes (1), flags (1), free_records_estimate (2), reserved (1) |
+| FAST_STATUS | 0x5040 | 8 | app_state (1), flags (1), newest_seq (4), journal_cookie (2) |
+| COMMAND | 0x5100 | 24 | gateway_epoch (4), request_id (2), device_id (4), journal_id (4), flags (1), start_seq (4), ack_through (4), max_records (1) |
+| RESULT header | 0x5200 | 24 | gateway_epoch (4), request_id (2), device_id (4), journal_id (4), result_code (1), record_count (1), first_seq (4), acked_seq (4) |
+| RESULT payload | 0x5218 | ≤ 101 | Các record liên tiếp |
+| Vùng ứng dụng | 0x6000–0x6FFF | – | Do profile định nghĩa, lõi không xử lý |
+
+- `magic = 0x4553`, `version = 0x0004`.
+- `capabilities`: bit 0 = 0x17 (luôn 0), bit 1 = FAST_STATUS (luôn 1 trong v0.4).
+- `flags` của STATUS và FAST_STATUS: bit 0 lỗi lưu trữ, bit 1 sắp đầy, bit 2 đầy, bit 3 có khoảng `seq` bị mất.
+- `free_records_estimate = 0xFFFFFFFF` khi chưa biết.
+- `journal_cookie` = CRC-32/ISO-HDLC của 16 byte `device_id || journal_id`, big-endian. Cookie chỉ để phát hiện thay đổi, không dùng làm định danh.
+- `record_bytes` từ 1 đến 202. `max_records ≤ floor(202 / record_bytes)`.
+
+### 4.3 Lệnh
+
+Cờ COMMAND: bit 0 = `HAS_ACK`.
+
+| Loại | Điều kiện |
+|---|---|
+| FETCH | `max_records > 0`, `start_seq > 0`, `HAS_ACK = 0`, `ack_through = 0` |
+| FETCH + ACK | Như FETCH, `HAS_ACK = 1`, `start_seq > ack_through` |
+| ACK-only | `HAS_ACK = 1`, `max_records = 0`, `start_seq = 0` |
+
+Token là cặp `(gateway_epoch, request_id)`. `gateway_epoch` khác 0, mới sau mỗi lần gateway khởi động và lấy từ bộ đếm bền trong DB. `request_id` tăng trong phiên; sắp tràn thì mở epoch mới.
+
+Node xử lý COMMAND theo đúng thứ tự:
+
+1. Kiểm tra tĩnh theo mục 4.4. Không đạt thì trả exception, không đổi RESULT.
+2. Token và nội dung giống hệt lệnh đang giữ: trả echo, không làm lại.
+3. Đang BUSY với lệnh khác: exception 0x06.
+4. Nhận lệnh: đặt RESULT thành token mới + BUSY trong cùng một vùng khóa, rồi trả echo.
+5. Worker xử lý ngoài callback: sai `device_id` hoặc `journal_id` thì WRONG_TARGET, không có tác dụng phụ.
+6. Có ACK: `ack_through > newest_seq` thì BAD_REQUEST. Lớn hơn `acked_seq` thì ghi bền rồi mới cập nhật. Nhỏ hơn hoặc bằng thì bỏ qua, không báo lỗi.
+7. Có FETCH: đọc và kiểm tra từng record, dừng trước record lỗi, rồi công bố toàn bộ RESULT trong một vùng khóa.
+
+ACK thành công nhưng FETCH lỗi thì RESULT vẫn mang `acked_seq` mới.
+
+### 4.4 Quy tắc trả lời, không có lựa chọn khác
+
+| Yêu cầu | Trả lời |
+|---|---|
+| 0x03 đúng base và đúng độ dài của STATUS hoặc FAST_STATUS | Dữ liệu |
+| 0x03 tại 0x5200, độ dài 24–125 word | Dữ liệu, phần thừa điền 0 |
+| 0x03 bất kỳ địa chỉ hoặc độ dài khác trong 0x5000–0x5FFF, gồm cả COMMAND | Exception 0x02 |
+| 0x10 không bắt đầu tại 0x5100 | Exception 0x02 |
+| 0x10 tại 0x5100, khác 24 word | Exception 0x03 |
+| COMMAND có bit lạ, sai điều kiện mục 4.3, hoặc `max_records` quá giới hạn | Exception 0x03 |
+| Token đang giữ nhưng nội dung khác | Exception 0x03 |
+| COMMAND mới khi đang BUSY | Exception 0x06 |
+| Bất kỳ yêu cầu nào khi node còn đang phục hồi nhật ký lúc khởi động | Exception 0x06 |
+| Function khác | Exception 0x01 |
+| Broadcast vào 0x5000–0x5FFF | Bỏ qua, không trả lời, không tác dụng phụ |
+
+### 4.5 Kết quả
+
+| Mã | Tên | `record_count` | `first_seq` |
+|---|---|---|---|
+| 0 | OK | FETCH: ≥ 1. ACK-only: 0 | FETCH: bằng `start_seq`. ACK-only: 0 |
+| 1 | NO_DATA | 0 | 0 |
+| 2 | BUSY | 0 | 0 |
+| 3 | GAP | 0 | `seq` kế tiếp đọc được, 0 nếu không có |
+| 4 | WRONG_TARGET | 0 | 0; `acked_seq = 0`, định danh lấy từ COMMAND |
+| 5 | BAD_REQUEST | 0 | 0 |
+| 6 | STORAGE_ERROR | 0 | `seq` kế tiếp đọc được, 0 nếu không có |
+| 7 | IDLE | 0 | 0; mọi trường khác bằng 0 |
+
+- NO_DATA: `start_seq > newest_seq`.
+- GAP: `start_seq` thuộc vùng đã thu hồi.
+- STORAGE_ERROR: `start_seq` thuộc vùng còn giữ nhưng record hỏng, hoặc thuộc khoảng mất ở mục 5.4.
+- Lô OK được phép ngắn hơn `max_records`. Khi gặp record lỗi giữa lô, chỉ trả phần liên tục phía trước.
+
+## 5. Hợp đồng node
+
+### 5.1 API
+
+```c
+int  easy_sync_node_init(easy_sync_node_t *n, const easy_sync_node_config_t *cfg);
+int  easy_sync_node_read_regs(easy_sync_node_t *n, uint16_t addr, uint16_t qty, uint16_t *out);
+int  easy_sync_node_write_regs(easy_sync_node_t *n, uint16_t addr, uint16_t qty, const uint16_t *in);
+int  easy_sync_node_step(easy_sync_node_t *n);
+int  easy_sync_node_append(easy_sync_node_t *n, const void *record, uint64_t *seq_out);
+void easy_sync_node_set_app_state(easy_sync_node_t *n, uint16_t state);
+```
+
+- `read_regs` và `write_regs` trả 0 hoặc mã exception Modbus. Chúng chỉ chép RAM, không chạm flash, không chờ.
+- `node_step` và `node_append` chạy ở **một** worker duy nhất.
+- `cfg` có hook `lock/unlock` bắt buộc để bảo vệ snapshot. Vùng khóa chỉ chép dữ liệu, không gọi storage.
+
+### 5.2 Hợp đồng lưu trữ
+
+`append`, `read(seq)`, `next_readable(seq)`, `get_status`, `persist_ack`, `maintain`.
+
+- `append` chỉ trả thành công khi record đọc lại đúng và đã có dấu commit.
+- `maintain` làm việc chậm như xóa sector trước. Ứng dụng quyết định khi nào được gọi.
+
+### 5.3 Backend `nor_ring`
+
+Thông số cấu hình được. Cấu hình tham chiếu cho W25Q16:
+
+| Vùng | Sector 4 KB | Dùng cho |
+|---|---:|---|
+| Log | 0–495 | 496 sector × 63 slot = 31.248 slot |
+| Meta | 496–499 | ACK bền, ghi nối tiếp xoay vòng |
+| Dành cho profile | 500–511 | Checkpoint và nhật ký sự kiện |
+
+**Slot 64 byte:** `seq` u64 (0) · record 48 byte (8) · CRC32 của byte 0–55 (56) · commit u32 `0xA5C35A3C` (60).
+
+**Slot đầu của sector là header:** dấu `ERASED` (0) · phiên bản, `device_id`, `journal_id`, `first_seq` · CRC32 · commit (60).
+
+Quy tắc ghi:
+
+1. Xóa sector xong mới ghi dấu `ERASED`. Sector không có dấu này phải xóa lại trước khi dùng.
+2. Mở sector: ghi các trường header và CRC, đọc lại, rồi ghi commit.
+3. Append: ghi `seq`, record và CRC, đọc lại, rồi ghi commit và đọc lại.
+4. Slot ghi dở là slot chết: ghi commit = 0 và bỏ qua. **`seq` đó dùng lại cho slot vật lý kế tiếp**, nên `seq` vẫn liên tục.
+5. Vì có slot chết, tìm record bằng `first_seq` của sector rồi quét `seq` trong sector. Không tính vị trí bằng phép chia.
+6. Trước khi xóa sector đang dùng, ghi commit của header về 0. Nếu mất điện giữa lúc xóa, sector không bị hiểu nhầm là còn hợp lệ.
+7. Chỉ xóa sector khi mọi record trong đó có `seq ≤ acked_seq`.
+8. Luôn cố giữ một sector đã xóa sẵn. Hết chỗ thì `append` trả lỗi đầy và giữ nguyên dữ liệu.
+
+Sector có header `device_id` khác thiết bị hiện tại là nhật ký lạ: báo lỗi, không ghi, không xóa.
+
+### 5.4 Phục hồi và sàn `seq`
+
+Khi khởi động:
+
+1. Đọc JEDEC ID. Không đúng thì báo lỗi lưu trữ.
+2. Đọc header mọi sector, chọn sector có `first_seq` lớn nhất làm đuôi.
+3. Quét slot ở đuôi. Slot commit đúng thì ghi lại commit một lần nữa để củng cố. Slot dở thì đánh dấu chết.
+4. Tính `newest_seq = max(quét được, high_water, acked_seq)`.
+
+`high_water` là `newest_seq` gần nhất do ứng dụng giữ ngoài flash, ví dụ backup SRAM. Không có thì bằng 0.
+
+Nếu `newest_seq` tính được lớn hơn số quét được, khoảng giữa là dữ liệu đã mất: đặt flag bit 3, ghi sự kiện, và append tiếp từ `newest_seq + 1`. FETCH vào khoảng đó trả STORAGE_ERROR.
+
+Log trống nhưng `high_water > 0` có thể là flash bị thay hoặc đọc lỗi. Dừng append và chờ kỹ thuật viên xác nhận. Khi được xác nhận, giữ `journal_id` cũ và áp dụng sàn `seq`.
+
+Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nhật ký cũ, hoặc khi kỹ thuật viên yêu cầu.
+
+## 6. Hợp đồng gateway
+
+### 6.1 Vòng đời một node
+
+| Trạng thái | Việc làm |
+|---|---|
+| DISCOVER | Đọc STATUS, kiểm tra magic, version, schema, `record_bytes`, định danh |
+| UNBOUND | `device_id` khác cấu hình: cảnh báo, không gửi COMMAND, chờ người vận hành gắn lại |
+| IDLE | Đọc FAST_STATUS định kỳ |
+| WAIT_RESULT | Đã gửi COMMAND, chờ đọc RESULT |
+| COMMIT | Kiểm tra và ghi DB |
+| ACK_PENDING | `cursor > acked_seq`, cần gửi ACK |
+| BLOCKED | Có khoảng thiếu chưa duyệt |
+| OFFLINE | Thử lại theo lịch riêng |
+
+Đọc STATUS đầy đủ khi khởi động, online lại, cookie đổi, `newest_seq` lùi, flags đổi, và ít nhất mỗi 30 giây.
+
+### 6.2 Đọc RESULT
+
+1. Gửi COMMAND, rồi phục vụ node khác. Chỉ quay lại sau `result_delay_ms`, mặc định 10 ms.
+2. Lần đầu đọc cả header và payload.
+3. Nếu BUSY, các lần sau chỉ đọc header 24 word, cách nhau tối thiểu 20 ms. Khi xong mới đọc đầy đủ.
+4. Token khác thì bỏ kết quả. Có thể gửi lại nguyên COMMAND cùng token.
+5. Quá 2 giây cho một lệnh thì giữ cursor và backoff.
+
+### 6.3 Kiểm tra và commit
+
+1. Kiểm tra token, định danh, mã, số lượng, `first_seq`, độ dài.
+2. Gọi hook `validate_record` của profile cho từng record. Record sai CRC32 thì không commit, đọc lại tối đa 3 lần rồi coi là STORAGE_ERROR tại `seq` đó.
+3. Trong một transaction: ghi record, tính lại cursor liên tục, lưu cursor.
+4. Trùng khóa và giống nội dung: bỏ qua. Trùng khóa nhưng khác nội dung: dừng node, báo `CONFLICT`, không ACK.
+5. Commit không rõ kết quả: đọc lại cursor từ DB rồi mới tiếp tục.
+
+SQLite dùng WAL và `synchronous=FULL`. `seq`, `device_id`, `journal_id` lưu bằng BLOB 8 byte big-endian.
+
+### 6.4 Khoảng thiếu
+
+Khi gặp GAP hoặc STORAGE_ERROR:
+
+1. Ghi một dòng `open_gap(from, to, reason)`. `to = first_seq - 1` nếu node có báo record kế tiếp, ngược lại `to = from`.
+2. Cảnh báo người vận hành.
+3. Tiếp tục tải từ `first_seq` trở đi và lưu vào DB, để nghiệp vụ không bị dừng. **Cursor và ACK vẫn đứng trước khoảng thiếu.**
+4. Người vận hành gọi `easy_sync_master_resolve_gap(from, to, reason, operator)`. Gateway lưu dấu đã duyệt, tính lại cursor qua khoảng đó, rồi ACK.
+
+STORAGE_ERROR được thử lại ít nhất 3 lần, cách nhau tối thiểu 10 giây, trước khi mở khoảng thiếu.
+
+### 6.5 Bất nhất
+
+- `cursor > newest_seq` trong cùng `journal_id`: dừng ACK, cảnh báo, chờ đối soát.
+- `journal_id` mới: cursor bắt đầu từ 0. Nếu nhật ký cũ còn phần chưa tải thì cảnh báo mất dữ liệu.
+- Hai địa chỉ trả cùng `device_id`: cảnh báo cấu hình.
+
+## 7. Lập lịch và sức khỏe bus
+
+Mỗi bus có một worker, mỗi thời điểm một giao dịch. Hai bus chạy song song. Ghi DB không được giữ cổng serial.
+
+Thứ tự ưu tiên: lệnh của ứng dụng → việc đọc định kỳ của ứng dụng → FAST_STATUS → STATUS → đồng bộ. Mỗi bus luôn dành **ít nhất một lô đồng bộ mỗi giây** khi có dữ liệu tồn. Đồng bộ xoay vòng, một lô mỗi node.
+
+| Mức node | Điều kiện mặc định |
+|---|---|
+| ONLINE | 2 phản hồi hợp lệ liên tiếp |
+| DEGRADED | Trên 2% giao dịch lỗi trong 5 phút, tối thiểu 100 mẫu |
+| OFFLINE | 3 lần liên tiếp không có phản hồi hợp lệ |
+
+- Node offline được thử lại sau 1, 2, rồi tối đa 5 giây. Mỗi vòng bus thử tối đa một node offline.
+- Exception Modbus là phản hồi hợp lệ về mặt kết nối.
+- Mức bus: `BUS_OK`, `BUS_PARTIAL` khi có node offline, `BUS_DOWN` khi mọi node offline.
+- Mỗi node có bộ đếm: giao dịch, timeout, lỗi CRC, exception, gửi lại, RTT trung bình và lớn nhất, lần phản hồi cuối, số record tồn, tuổi record tồn cũ nhất.
+- Lõi phát sự kiện khi trạng thái đổi. Lõi không gửi cảnh báo ra ngoài.
+
+## 8. Tầng vật lý tham chiếu
+
+- 2 bus, mỗi bus 16 node, 38400 baud, 8E1. Tốc độ cấu hình được.
+- Khoảng nghỉ giữa frame tối thiểu 1,75 ms khi baud trên 19200.
+- Timeout chờ byte đầu 100 ms.
+
+| Giao dịch ở 38400 | Thời gian tính toán |
+|---|---:|
+| FAST_STATUS | 17 ms |
+| RESULT chỉ header | 26 ms |
+| COMMAND | 27 ms |
+| RESULT 4 record × 48 byte | 81 ms |
+| Một lô đầy đủ | 108 ms |
+
+Số liệu gồm hai khoảng nghỉ và 5 ms xử lý ở node, không gồm lỗi và chờ BUSY.
+
+## 9. Adapter nanoMODBUS
+
+1. Chỉ đưa vào thư viện **frame hoàn chỉnh**, đã tách theo khoảng nghỉ và có địa chỉ của mình hoặc 0. Không đưa luồng byte chung của bus.
+2. `unit_id = 0` trong callback là broadcast: áp dụng mục 4.4.
+3. nanoMODBUS mặc định không gửi được exception 0x06. Sửa một dòng trong `nanomodbus.h`, giữ bản sửa trên fork riêng của công ty:
+
+```c
+#define nmbs_error_is_exception(e) (((e) > 0 && (e) < 5) || (e) == 6)
+```
+
+4. Dự án sử dụng cung cấp nanoMODBUS; `easy_sync` không chứa bản sao và không có submodule lồng nhau. Commit gốc đã thử trên PC: `773e77f`.
+5. Không đăng ký callback ghi một thanh ghi, để function 0x06 trả exception 0x01.
+
+## 10. Kiểm thử bắt buộc
+
+| Nhóm | Nội dung |
+|---|---|
+| Codec | Mọi frame trong `easy_sync_vectors_v0.4.json`, hai chiều; payload lẻ; 125 word; buffer ngắn |
+| Quy tắc trả lời | Từng dòng của mục 4.4 |
+| Đồng bộ | Mất, lặp, trễ, hỏng frame; token cũ; mất ACK cuối; gateway reboot ở mọi bước |
+| `nor_ring` | Cắt điện tại **từng** thao tác program và erase, kể cả khi đang phục hồi; log quay vòng; đầy; slot chết; mất đuôi |
+| Khoảng thiếu | Record hỏng giữa log, vẫn tải phần sau, ACK đứng yên, duyệt xong thì chạy tiếp |
+| Lập lịch | 2 bus × 16 node; một node offline; một node BUSY lâu; tất cả tồn dữ liệu; đồng bộ không bị bỏ đói |
+| Fuzz | `write_regs`, `read_regs` và giải mã với dữ liệu ngẫu nhiên, chạy ASan và UBSan |
+
+Điều kiện đạt chung: record ở gateway khớp 100% record đã append thành công, không trùng, không có `seq` nào mang hai nội dung.
