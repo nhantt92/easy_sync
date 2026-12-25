@@ -24,3 +24,12 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - Mục 5.2, 5.3: ứng dụng so record cuối trước khi chạy `maintain`; `append` và `maintain` không bao giờ thu hồi record có `seq = newest_seq`, kể cả khi đã ACK.
   - Mục 5.4: `high_water` lưu kèm `journal_id` và chỉ làm sàn cho đúng nhật ký đó; flash trống không còn `journal_id` thì mốc này vẫn là dấu vết nhật ký cũ.
   - Mục 5.4: mất bản ghi ACK thì không suy `acked_seq` từ `oldest_seq`, chưa thu hồi thêm sector.
+- Thêm `master.h`, `master.c`: lõi master cho một node, giao diện store gateway `easy_sync_gw_store_t`. Bỏ khỏi bản dựng bằng `EASY_SYNC_DISABLE_MASTER`. Chưa có lập lịch nhiều node và sức khỏe bus.
+- Đổi hợp đồng gateway trong đặc tả v0.4, không đổi wire version và không đổi node:
+  - Mục 6.4: hai mốc `cursor`, `through`; `first_seq = 0` thì khoảng thiếu kéo tới `newest_seq` đã biết trước đó, thay cho một `seq`; khoảng đang mở được đọc lại và lấp; `resolve_gap` đọc lại lần cuối và có `force`; chờ tối đa 10 phút khi có cờ lỗi lưu trữ.
+  - Mục 6.5: xét `through` thay cho `cursor`; kiểm tra record neo; cờ dừng bền và `clear_halt`; `acked_seq > through`; lưu `newest_seq` từng thấy.
+  - Mục 6.1: thêm INCOMPATIBLE, HALTED, STORE_FAULT; ACK_PENDING và BLOCKED là cờ.
+- Làm rõ đặc tả phần gateway:
+  - Mục 5.2: backend bật flag bit 0 khi đọc lỗi phần cứng.
+  - Mục 6.2: làm lại lệnh đã có kết quả thì dùng `request_id` mới; trả lời trễ; giữ token khi BUSY lâu; chống quay vòng.
+  - Mục 6.3: record sai CRC32 dùng chung bộ đếm thử lại và lưu bền bản thô.

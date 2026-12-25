@@ -266,19 +266,22 @@ static int get_status(void *ctx, easy_sync_store_status_t *out)
 {
     uint64_t oldest = 0, unacked = 0;
     unsigned i, j, free_records = 0;
+    const sector_t *last;
     (void)ctx;
     CHECK(!power_locked);
     CHECK(!power_in_callback);
     if (ram.state != EASY_SYNC_STORE_OK) return ram.state;
+    last = active();
     for (i = 0; i < FX_SECTORS; ++i) {
         const sector_t *s = &medium.sector[i];
-        if (!is_used(s) || reclaimable(s)) free_records += FX_SLOTS;
-        for (j = 0; is_used(s) && j < FX_SLOTS; ++j) {
+        int used = is_used(s);
+        if (!used || reclaimable(s)) free_records += FX_SLOTS;
+        for (j = 0; used && j < FX_SLOTS; ++j) {
             const slot_t *r = &s->slot[j];
-            if (s == active() && is_blank(r, sizeof *r)) ++free_records;
+            if (s == last && is_blank(r, sizeof *r)) ++free_records;
             if (r->commit != COMMIT || r->body.seq > ram.newest) continue;
             if (r->body.seq > ram.acked) ++unacked;
-            if (is_readable(r) && (!oldest || r->body.seq < oldest)) oldest = r->body.seq;
+            if ((!oldest || r->body.seq < oldest) && is_readable(r)) oldest = r->body.seq;
         }
     }
     memset(out, 0, sizeof *out);

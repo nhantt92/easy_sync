@@ -191,6 +191,7 @@ void easy_sync_node_set_app_state(easy_sync_node_t *n, uint16_t state);
 - Sau UNSURE, hoặc sau khi mất điện lúc đang `append`, ứng dụng phải mở nhật ký và so với record cuối **trước khi chạy `maintain`** và trước khi ghi lại cùng dữ liệu.
 - `append` và `maintain` **không bao giờ thu hồi record có `seq = newest_seq`**, kể cả khi đã ACK, để ứng dụng luôn đọc lại được record cuối sau khi khởi động. Vì vậy, không đọc được record cuối nghĩa là record đó hỏng hoặc bị mất, không phải đã thu hồi.
 - Backend cấp `seq`. `get_status` chỉ đọc RAM.
+- `read` hoặc `next_readable` gặp lỗi phần cứng thì backend phải bật flag bit 0 cho tới khi đọc lại được. Node trả `first_seq = 0` cả khi không còn record lẫn khi `next_readable` lỗi; gateway phân biệt hai trường hợp bằng bit này.
 - `maintain` làm việc chậm như xóa sector trước. Ứng dụng quyết định khi nào được gọi.
 
 ### 5.3 Backend `nor_ring`
@@ -255,7 +256,12 @@ Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nh�
 | COMMIT | Kiểm tra và ghi DB |
 | ACK_PENDING | `cursor > acked_seq`, cần gửi ACK |
 | BLOCKED | Có khoảng thiếu chưa duyệt |
+| INCOMPATIBLE | Sai magic, version, schema, `record_bytes`: cảnh báo, không gửi COMMAND |
+| HALTED | Đã dừng theo mục 6.5: không gửi COMMAND, vẫn đọc STATUS và FAST_STATUS |
+| STORE_FAULT | Store của gateway lỗi: không FETCH, không ACK, vẫn đọc FAST_STATUS |
 | OFFLINE | Thử lại theo lịch riêng |
+
+ACK_PENDING và BLOCKED là cờ, đi kèm trạng thái khác, vì node có khoảng thiếu vẫn được tải phần sau.
 
 Đọc STATUS đầy đủ khi khởi động, online lại, cookie đổi, `newest_seq` lùi, flags đổi, và ít nhất mỗi 30 giây.
 
@@ -265,12 +271,15 @@ Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nh�
 2. Lần đầu đọc cả header và payload.
 3. Nếu BUSY, các lần sau chỉ đọc header 24 word, cách nhau tối thiểu 20 ms. Khi xong mới đọc đầy đủ.
 4. Token khác thì bỏ kết quả. Có thể gửi lại nguyên COMMAND cùng token.
-5. Quá 2 giây cho một lệnh thì giữ cursor và backoff.
+5. Quá 2 giây cho một lệnh thì giữ cursor và backoff 1, 2, rồi 5 giây. Node đang BUSY thì giữ token và đọc lại header, không gửi lệnh mới.
+6. Lệnh đã có kết quả mà muốn làm lại thì phải dùng `request_id` mới. Gửi lại token cũ chỉ nhận lại RESULT cũ.
+7. RTU không có số giao dịch, nên trả lời trễ có thể lọt. Echo của COMMAND chỉ là gợi ý; chỉ RESULT đúng token mới chứng minh lệnh được nhận. Kết luận `device_id` khác, `journal_id` đổi, hoặc node lùi mốc cần hai lần đọc STATUS cách nhau ít nhất 1 giây.
+8. 3 lệnh hoặc 3 lần đọc lại STATUS liên tiếp không có tiến triển thì backoff 1, 2, rồi 5 giây và báo sự kiện.
 
 ### 6.3 Kiểm tra và commit
 
 1. Kiểm tra token, định danh, mã, số lượng, `first_seq`, độ dài. Bộ giải mã RESULT chỉ kiểm tra độ dài và số lượng record; đối chiếu với lệnh đã gửi và với bảng mục 4.5 là việc của master.
-2. Gọi hook `validate_record` của profile cho từng record. Record sai CRC32 thì không commit, đọc lại tối đa 3 lần rồi coi là STORAGE_ERROR tại `seq` đó.
+2. Gọi hook `validate_record` của profile cho từng record. Record sai CRC32 thì không commit, đọc lại tối đa 3 lần, cách nhau tối thiểu 10 giây, rồi mở khoảng thiếu tại đúng `seq` đó và lưu bền bản thô kèm theo. Dùng chung bộ đếm với STORAGE_ERROR.
 3. Trong một transaction: ghi record, tính lại cursor liên tục, lưu cursor.
 4. Trùng khóa và giống nội dung: bỏ qua. Trùng khóa nhưng khác nội dung: dừng node, báo `CONFLICT`, không ACK.
 5. Commit không rõ kết quả: đọc lại cursor từ DB rồi mới tiếp tục.
@@ -281,19 +290,28 @@ SQLite dùng WAL và `synchronous=FULL`. `seq`, `device_id`, `journal_id` lưu b
 
 STORAGE_ERROR cho lệnh có ACK mà `acked_seq < ack_through` là lỗi ghi ACK. Gateway thử lại sau, cảnh báo lỗi lưu trữ và **không mở khoảng thiếu**.
 
+Gateway giữ hai mốc: `cursor` để ACK, và `through` để tải tiếp. Mọi `seq ≤ through` đều là record đã lưu, khoảng thiếu đang mở, hoặc khoảng đã duyệt bỏ. `cursor` đứng ngay trước khoảng đang mở thấp nhất; không có khoảng nào thì bằng `through`.
+
 Các trường hợp GAP hoặc STORAGE_ERROR còn lại:
 
-1. Ghi một dòng `open_gap(from, to, reason)`. `to = first_seq - 1` nếu node có báo record kế tiếp, ngược lại `to = from`.
+1. Ghi một dòng `open_gap(from, to, reason)`. `to = first_seq - 1` nếu node có báo record kế tiếp, ngược lại `to` là `newest_seq` đã biết **trước khi gửi lệnh đó**.
 2. Cảnh báo người vận hành.
-3. Tiếp tục tải từ `first_seq` trở đi và lưu vào DB, để nghiệp vụ không bị dừng. **Cursor và ACK vẫn đứng trước khoảng thiếu.**
-4. Người vận hành gọi `easy_sync_master_resolve_gap(from, to, reason, operator)`. Gateway lưu dấu đã duyệt, tính lại cursor qua khoảng đó, rồi ACK.
+3. Tiếp tục tải từ `to + 1` trở đi và lưu vào DB, để nghiệp vụ không bị dừng. **Cursor và ACK vẫn đứng trước khoảng thiếu.**
+4. Khoảng đang mở được đọc lại khi node online lại, khi cờ lỗi lưu trữ tắt, và mỗi 1 giờ. Đọc được record nào thì lấp record đó.
+5. Người vận hành gọi `easy_sync_master_resolve_gap(from, to, force, reason, operator)`. Gateway đọc lại khoảng đó lần cuối (chỗ không đọc được phải thử đủ 4 lần), chỉ duyệt bỏ phần vẫn không đọc được, tính lại cursor, rồi ACK. Node offline hoặc đang có cờ lỗi lưu trữ thì từ chối, trừ khi người vận hành chọn ép buộc; việc ép buộc được lưu lại.
 
-STORAGE_ERROR được thử lại ít nhất 3 lần, cách nhau tối thiểu 10 giây, trước khi mở khoảng thiếu.
+Record đến sau khi khoảng của nó đã duyệt bỏ vẫn được lưu, đánh dấu đến muộn, và báo sự kiện.
+
+STORAGE_ERROR được thử lại ít nhất 3 lần, cách nhau tối thiểu 10 giây, trước khi mở khoảng thiếu. Khi STATUS có flag bit 0 thì thử lại và cảnh báo tối đa 10 phút; quá hạn mà `first_seq` khác 0 thì mở khoảng thiếu, `first_seq = 0` thì **không mở**, chỉ cảnh báo.
 
 ### 6.5 Bất nhất
 
-- `cursor > newest_seq` trong cùng `journal_id`: dừng ACK, cảnh báo, chờ đối soát.
-- `journal_id` mới và khác 0: cursor bắt đầu từ 0. Nếu nhật ký cũ còn phần chưa tải thì cảnh báo mất dữ liệu.
+- `through > newest_seq` trong cùng `journal_id`: dừng node, cảnh báo, chờ đối soát. Xét `through` chứ không chỉ `cursor`, vì record sau khoảng thiếu cũng đã lưu.
+- **Kiểm tra record neo:** mỗi khi kết nối lại mà gateway có record mới hơn `acked_seq`, đọc lại record lớn nhất đã lưu, không kèm ACK, và so nội dung. Không đọc được thì thử tối đa 3 record khác có `seq > acked_seq`; vẫn không được thì báo sự kiện rồi tiếp tục. Việc này phát hiện `seq` bị cấp lại trong lúc gateway không theo dõi.
+- **Dừng node** (CONFLICT hoặc node lùi mốc) được lưu bền theo `journal_id`. `easy_sync_master_clear_halt(reason, operator)` nghĩa là kiểm tra lại, còn xung đột thì dừng lại. Không có cách bỏ qua xung đột.
+- Xung đột thật được xử lý ở node: xuất nhật ký, rồi kỹ thuật viên tạo `journal_id` mới.
+- `acked_seq > through`: DB của gateway có thể vừa khôi phục từ bản cũ. Báo sự kiện, tải phần node còn giữ; phần đã thu hồi thành khoảng thiếu.
+- `journal_id` mới và khác 0: cursor bắt đầu từ 0. Nếu nhật ký cũ còn phần chưa tải thì cảnh báo mất dữ liệu. Gateway lưu bền `newest_seq` từng thấy của mỗi nhật ký để biết điều này sau khi khởi động lại.
 - Hai địa chỉ trả cùng `device_id`: cảnh báo cấu hình.
 
 ## 7. Lập lịch và sức khỏe bus
