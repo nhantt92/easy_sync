@@ -423,6 +423,10 @@ static void test_lost_ack(void)
         oldest = bus_status().oldest_seq;
         CHECK(oldest == 7);
         CHECK(bus_status().acked_seq == old);     /* not guessed from oldest_seq */
+        /* It may prepare empty places once, but takes nothing away. */
+        CHECK(fx_store.maintain(NULL) == EASY_SYNC_STORE_OK);
+        CHECK(bus_status().oldest_seq == oldest);
+        for (seq = 7; seq <= 9; ++seq) CHECK(fx_is_durable(seq));
         writes = fx_writes;
         CHECK(fx_store.maintain(NULL) == EASY_SYNC_STORE_OK);
         CHECK(fx_writes == writes);

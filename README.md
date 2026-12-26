@@ -5,7 +5,7 @@ Thư viện C99 đồng bộ nhật ký từ node về gateway qua Modbus RTU tr
 - Đặc tả: `docs/Easy_Sync_SPEC_v0.4.md`
 - Frame mẫu: `vectors/easy_sync_vectors_v0.4.json`
 
-Trạng thái: 0.1.0, có codec thanh ghi (`wire.h`, `wire.c`), lõi node (`node.h`, `node.c`) và lõi master cho một node (`master.h`, `master.c`, thiết kế ở `docs/design_s3b.md`). Chưa có lập lịch nhiều node, sức khỏe bus và các adapter; các backend RAM trong `tests/` chỉ để test.
+Trạng thái: 0.1.0, có codec thanh ghi (`wire.h`, `wire.c`), lõi node (`node.h`, `node.c`) và lõi master cho một node (`master.h`, `master.c`, thiết kế ở `docs/design_s3b.md`). `adapters/nor_ring` là nhật ký trên SPI NOR (thiết kế ở `docs/design_s4.md`), mới chạy trên flash mô phỏng, chưa thử chip thật. Chưa có lập lịch nhiều node, sức khỏe bus và các adapter khác; các backend RAM trong `tests/` chỉ để test.
 
 Chạy test trên PC (cần CMake và GCC hoặc Clang):
 
@@ -24,8 +24,10 @@ build/test_node_power random <số seed> <seed đầu>
 build/test_node_power points <phần> <tổng số phần>   # cắt điện tại mọi điểm
 build/test_master_power random <số seed> <seed đầu>   # master và node, mọi lỗi cùng lúc
 build/test_node_power last 0 1                       # record cuối luôn đọc lại được
+build/test_nor_power small|hard|unmarked <phần> <tổng số phần>   # nor_ring, cắt điện mọi điểm; 120 phần mỗi loại
+build/test_nor_power random <seed đầu> <số seed>
 ```
 
 Thêm backend lưu trữ mới: viết lại `tests/store_fixture.h` cho backend đó rồi chạy cùng bộ test.
 
-Khi đưa vào firmware, chỉ biên dịch `src/` và các adapter cần dùng. Không biên dịch `tests/`.
+Khi đưa vào firmware, chỉ biên dịch `src/` và các adapter cần dùng (target `easy_sync_nor_ring`). Không biên dịch `tests/`.

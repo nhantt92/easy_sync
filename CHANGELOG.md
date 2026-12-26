@@ -33,3 +33,13 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - Mục 5.2: backend bật flag bit 0 khi đọc lỗi phần cứng.
   - Mục 6.2: làm lại lệnh đã có kết quả thì dùng `request_id` mới; trả lời trễ; giữ token khi BUSY lâu; chống quay vòng.
   - Mục 6.3: record sai CRC32 dùng chung bộ đếm thử lại và lưu bền bản thô.
+- Thêm `adapters/nor_ring`: nhật ký trên SPI NOR (S4A, chạy trên NOR mô phỏng, chưa thử chip thật). Chỉ hỗ trợ `record_bytes = 48`.
+- Viết lại mục 5.3, 5.4 của đặc tả cho `nor_ring`, không đổi wire version:
+  - Vị trí và số sector theo cấu hình, bỏ layout W25Q16 cố định. Định dạng từng byte của slot, header, meta; có phiên bản định dạng.
+  - CRC của slot tính thêm `device_id` và `journal_id`.
+  - Ghi 0 cả header trước khi xóa sector; đọc lại thấy trắng mới ghi dấu `ERASED`.
+  - Chỉ tin sector đã xóa trong lần cấp điện hiện tại; ghi lại dấu ACK sau mỗi lần mở; ứng dụng nâng `high_water` ngay sau khi mở.
+  - Commit chưa ổn định sau mất điện; bỏ slot trống đầu tiên sau mỗi lần mở; sector hỏng; tạo nhật ký dở; duyệt chỉ đọc.
+  - `newest_seq` tính cả `first_seq` của đuôi. Log trống mà meta có `acked_seq > 0` cũng là mất dữ liệu.
+  - Kiểm tra JEDEC là việc của ứng dụng.
+- Mục 5.2: tách lỗi phần cứng khỏi record hỏng; `append` được xóa tối đa một sector.

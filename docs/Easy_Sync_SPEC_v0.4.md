@@ -191,56 +191,82 @@ void easy_sync_node_set_app_state(easy_sync_node_t *n, uint16_t state);
 - Sau UNSURE, hoặc sau khi mất điện lúc đang `append`, ứng dụng phải mở nhật ký và so với record cuối **trước khi chạy `maintain`** và trước khi ghi lại cùng dữ liệu.
 - `append` và `maintain` **không bao giờ thu hồi record có `seq = newest_seq`**, kể cả khi đã ACK, để ứng dụng luôn đọc lại được record cuối sau khi khởi động. Vì vậy, không đọc được record cuối nghĩa là record đó hỏng hoặc bị mất, không phải đã thu hồi.
 - Backend cấp `seq`. `get_status` chỉ đọc RAM.
+- Lỗi phần cứng phải tách khỏi record hỏng. Hàm đọc flash báo lỗi, hoặc cùng một chỗ đọc ra khác nhau giữa các lần, là lỗi phần cứng (IO). Đọc nhiều lần giống nhau mà CRC sai mới là record hỏng (BAD). Chỉ riêng một slot cứ đọc khác nhau, trong khi chỗ khác đọc ổn định, thì sau 3 lần thử được coi là BAD.
+- `append` được xóa tối đa một sector khi không còn sector đã xóa sẵn mà có sector được phép thu hồi.
 - `read` hoặc `next_readable` gặp lỗi phần cứng thì backend phải bật flag bit 0 cho tới khi đọc lại được. Node trả `first_seq = 0` cả khi không còn record lẫn khi `next_readable` lỗi; gateway phân biệt hai trường hợp bằng bit này.
 - `maintain` làm việc chậm như xóa sector trước. Ứng dụng quyết định khi nào được gọi.
 
 ### 5.3 Backend `nor_ring`
 
-Thông số cấu hình được. Cấu hình tham chiếu cho W25Q16:
+Nằm ở `adapters/nor_ring`. Chi tiết và lý do ở `docs/design_s4.md`.
 
-| Vùng | Sector 4 KB | Dùng cho |
-|---|---:|---|
-| Log | 0–495 | 496 sector × 63 slot = 31.248 slot |
-| Meta | 496–499 | ACK bền, ghi nối tiếp xoay vòng |
-| Dành cho profile | 500–511 | Checkpoint và nhật ký sự kiện |
+**Cấu hình.** Bên gọi cấp ba hàm `read`, `program`, `erase` có mã lỗi, và vị trí, số sector của hai vùng **meta** và **log**. `nor_ring` không biết loại chip, không đọc JEDEC, không biết các vùng khác trên chip. Layout cụ thể thuộc profile của ứng dụng. Meta cần ít nhất 2 sector tốt, khuyến nghị 4. RAM cố định, không tăng theo số sector.
 
-**Slot 64 byte:** `seq` u64 (0) · record 48 byte (8) · CRC32 của byte 0–55 (56) · commit u32 `0xA5C35A3C` (60).
+**Bản này chỉ hỗ trợ `record_bytes = 48`.** Giá trị khác bị từ chối lúc init.
 
-**Slot đầu của sector là header:** dấu `ERASED` (0) · phiên bản, `device_id`, `journal_id`, `first_seq` · CRC32 · commit (60).
+Số nguyên trong flash là little-endian. Commit = `0xA5C35A3C`. Dấu `ERASED` = `0x45524153`. Mọi khối dài 64 byte, CRC32 ở byte 56, commit ở byte 60.
+
+| Khối | Nội dung |
+|---|---|
+| Slot record | `seq` u64 (0) · record 48 byte (8). CRC tính trên `device_id`, `journal_id` (không ghi vào slot), rồi byte 0–55 |
+| Header sector log, slot đầu | `ERASED` (0) · phiên bản u8 (4) · log2 cỡ sector u8 (5) · `record_bytes` u8 (6) · 0 (7) · `device_id` u64 (8) · `journal_id` u64 (16) · `first_seq` u64 (24) · `lost_through` u64 (32) · `log_first` u16 (40) · `log_sectors` u16 (42) · `lost_count` u64 (44) · 0 (52). CRC tính trên byte 4–55 |
+| Bản ghi meta | `generation` u32 (0) · phiên bản u8 (4) · log2 cỡ sector u8 (5) · `record_bytes` u8 (6) · trạng thái u8 (7): 1 đang tạo, 2 đang dùng · `device_id` u64 (8) · `journal_id` u64 (16) · `acked_seq` u64 (24), khi đang tạo là sàn `seq` · `log_first` u16 (32) · `log_sectors` u16 (34) · 10 × u16 số sector hỏng (36), `0xFFFF` là trống. CRC tính trên byte 0–55 |
+
+`lost_through` là `seq` cuối của khoảng mất gần nhất, `lost_count` là tổng số `seq` đã mất. Slot đầu của sector meta chỉ có dấu `ERASED`. Bản meta hợp lệ có `generation` lớn nhất là bản đang dùng.
+
+Phiên bản định dạng hiện là 1. CRC đúng mà phiên bản lạ thì báo lỗi, không ghi, không xóa. Vị trí của phiên bản, CRC và commit không đổi ở các phiên bản sau.
 
 Quy tắc ghi:
 
-1. Xóa sector xong mới ghi dấu `ERASED`. Sector không có dấu này phải xóa lại trước khi dùng.
-2. Mở sector: ghi các trường header và CRC, đọc lại, rồi ghi commit.
+1. Xóa sector xong, đọc lại thấy trắng, mới ghi dấu `ERASED`. Sector không có dấu này phải xóa lại trước khi dùng, kể cả khi đọc thấy trắng.
+2. Mở sector: ghi các trường header và CRC, đọc lại, rồi ghi commit và đọc lại. Sector được mở lần lượt theo vòng, bỏ qua sector hỏng.
 3. Append: ghi `seq`, record và CRC, đọc lại, rồi ghi commit và đọc lại.
-4. Slot ghi dở là slot chết: ghi commit = 0 và bỏ qua. **`seq` đó dùng lại cho slot vật lý kế tiếp**, nên `seq` vẫn liên tục.
-5. Vì có slot chết, tìm record bằng `first_seq` của sector rồi quét `seq` trong sector. Không tính vị trí bằng phép chia.
-6. Trước khi xóa sector đang dùng, ghi commit của header về 0. Nếu mất điện giữa lúc xóa, sector không bị hiểu nhầm là còn hợp lệ.
-7. Chỉ xóa sector khi mọi record trong đó có `seq ≤ acked_seq` và không chứa `newest_seq` (mục 5.2).
-8. Luôn cố giữ một sector đã xóa sẵn. Hết chỗ thì `append` trả lỗi đầy và giữ nguyên dữ liệu.
+4. Slot ghi dở là slot chết: ghi commit = 0 và bỏ qua. **`seq` đó dùng lại cho slot vật lý kế tiếp**, nên `seq` vẫn liên tục. Slot có commit đúng mà CRC sai là record hỏng, không phải slot chết: nó chiếm một `seq`.
+5. Vì có slot chết, tìm record bằng `first_seq` của sector rồi tìm `seq` trong sector.
+6. Trước khi xóa một sector, ghi **cả 64 byte** header về 0 và đọc lại. Vẫn đọc hợp lệ thì không xóa, trừ lần thử thứ ba. Chỉ tin sector đã xóa trong chính lần cấp điện này; dấu `ERASED` từ trước thì xóa lại.
+7. Chỉ thu hồi sector cũ nhất, khi mọi record trong đó có `seq ≤ acked_seq` và không chứa record cuối (mục 5.2).
+8. `maintain` giữ sẵn sector đã xóa, mỗi lần gọi xóa tối đa một sector. Hết chỗ thì `append` trả lỗi đầy và giữ nguyên dữ liệu.
+9. ACK ghi nối tiếp trong meta. Hết sector thì ghi bản đầy đủ vào sector meta kế tiếp đã xóa sẵn. Không bao giờ xóa sector đang giữ bản hiện tại.
 
-Sector có header `device_id` khác thiết bị hiện tại là nhật ký lạ: báo lỗi, không ghi, không xóa.
+**Sector hỏng.** Chuẩn bị một sector thất bại 3 lần liên tiếp, trong khi chỗ khác vẫn đọc tốt, thì đưa vào danh sách hỏng trong meta trước khi bỏ qua nó. Lỗi bus, lỗi nguồn không được tính. Nhiều sector liên tiếp cùng lỗi là lỗi chip: bật flag bit 0, không thêm vào danh sách. Dưới 2 sector meta tốt, hoặc danh sách đủ 10, thì bật flag bit 0.
 
 ### 5.4 Phục hồi và sàn `seq`
 
-Khi khởi động:
+Ứng dụng kiểm tra JEDEC ID trước. Khi mở, `nor_ring`:
 
-1. Đọc JEDEC ID. Không đúng thì báo lỗi lưu trữ.
-2. Đọc header mọi sector, chọn sector có `first_seq` lớn nhất làm đuôi.
-3. Quét slot ở đuôi. Slot commit đúng thì ghi lại commit một lần nữa để củng cố. Slot dở thì đánh dấu chết.
-4. Tính `newest_seq = max(quét được, high_water, acked_seq)`.
+1. Đọc meta và header mọi sector log. Header hỏng thì tìm record hợp lệ trong sector đó.
+2. Kiểm tra phiên bản, `device_id`, `journal_id`, số sector log, `record_bytes`. Có điểm không khớp thì báo lỗi, **không ghi, không xóa**, chờ kỹ thuật viên. Lỗi đọc thì thử lại sau, không coi là trống.
+3. Đuôi là sector có `first_seq` lớn nhất. Đánh dấu chết mọi slot dở trong đó.
+4. Ghi lại commit của record cuối, của header đuôi và của bản meta mới nhất, rồi đọc lại 16 lần.
+5. Tính `newest_seq = max(quét được, first_seq của đuôi − 1, high_water, acked_seq)`.
+6. `acked_seq > 0` thì ghi lại một bản meta mới, vì bản cũ có thể hỏng về sau.
 
-`high_water` là `newest_seq` gần nhất do ứng dụng giữ ngoài flash, ví dụ backup SRAM. Không có thì bằng 0.
+**Commit của record cuối không ổn định** (16 lần đọc có lần sai hoặc khác nhau, hoặc CRC đúng mà commit không đúng):
+
+- Có `high_water` hợp lệ, và `seq` lớn hơn cả `high_water` lẫn `acked_seq`: record chưa từng được công bố. Đánh dấu slot chết, dùng lại `seq`.
+- Ngược lại, hoặc không có `high_water`: giữ nguyên `seq` đã cấp, báo record đó không đọc được, không cấp lại.
+
+Slot có thân đúng CRC mà chưa có commit đúng, và phải giữ số: ghi lại thân và commit rồi kiểm 16 lần như trên. Ổn định thì là record bình thường.
+
+Ứng dụng phải nâng `high_water` lên `newest_seq` ngay sau khi mở, trước khi node công bố.
+
+Backend phải cho ứng dụng biết kết quả này trước khi ứng dụng so record cuối (mục 5.2).
+
+**Sau mỗi lần mở, slot trống đầu tiên ở đuôi không được dùng**: có thể mất điện lúc vừa bắt đầu ghi nó, đọc như trắng nhưng chưa ổn định. Lần `append` đầu tiên ghi commit của slot đó về 0 rồi dùng slot kế. Meta làm tương tự ở lần ACK đầu. Sector xóa sẵn kế tiếp luôn phải xóa lại trước khi dùng.
+
+`high_water` là `newest_seq` gần nhất do ứng dụng giữ ngoài flash, ví dụ backup SRAM. Mốc bằng 0 kèm `journal_id` đúng vẫn là mốc hợp lệ: chưa công bố record nào. Mất hoặc hỏng thì coi là không có.
 
 `high_water` phải được lưu **kèm `journal_id`** của nhật ký sinh ra nó, và chỉ dùng làm sàn khi `journal_id` khớp với nhật ký đang mở. Ứng dụng giữ nhiều mốc như vậy thì lấy mốc lớn nhất trong các mốc khớp. Ứng dụng biết `journal_id` từ lúc mở nhật ký, nên `on_committed` không cần truyền thêm.
 
-Nếu `newest_seq` tính được lớn hơn số quét được, khoảng giữa là dữ liệu đã mất: đặt flag bit 3, ghi sự kiện, và append tiếp từ `newest_seq + 1`. FETCH vào khoảng đó trả STORAGE_ERROR.
+Nếu `newest_seq` tính được lớn hơn số quét được, khoảng giữa là dữ liệu đã mất: đặt flag bit 3, ghi sự kiện, và append tiếp từ `newest_seq + 1`, trong một sector mới có `lost_through = newest_seq`. FETCH vào khoảng đó trả STORAGE_ERROR.
 
-Log trống nhưng `high_water > 0` có thể là flash bị thay hoặc đọc lỗi. Dừng append và chờ kỹ thuật viên xác nhận. Khi được xác nhận, giữ `journal_id` cũ và áp dụng sàn `seq`. Nếu flash trống tới mức không còn `journal_id` để so thì `high_water` với `journal_id` bất kỳ vẫn là dấu vết nhật ký cũ: vẫn dừng và chờ, không bỏ qua mốc đó để tạo nhật ký mới.
+Log trống mà `high_water > 0`, hoặc meta có `acked_seq > 0`, có thể là flash bị thay hoặc đọc lỗi: record cuối không bao giờ bị thu hồi, nên log của một nhật ký đã có record không thể trống. Dừng append và chờ kỹ thuật viên xác nhận. Khi được xác nhận, giữ `journal_id` cũ, áp dụng sàn `seq` và mở ngay một sector với `first_seq = sàn + 1` để không phải xác nhận lại. Nếu flash trống tới mức không còn `journal_id` để so thì `high_water` với `journal_id` bất kỳ vẫn là dấu vết nhật ký cũ: vẫn dừng và chờ, không bỏ qua mốc đó để tạo nhật ký mới.
 
-Nếu bản ghi ACK bền bị mất, `acked_seq` về mốc cũ hơn hoặc 0. **Không suy `acked_seq` từ `oldest_seq`.** Node chờ gateway gửi lại ACK và chưa thu hồi thêm sector nào cho tới lúc đó. Trong thời gian này, vùng đã thu hồi không phân biệt được với vùng bị mất, nên bit 3 có thể bật và FETCH vào vùng đó trả STORAGE_ERROR.
+Nếu bản ghi ACK bền bị mất, `acked_seq` về mốc cũ hơn hoặc 0. **Không suy `acked_seq` từ `oldest_seq`.** Node chờ gateway gửi lại ACK và chưa thu hồi thêm sector nào cho tới lúc đó. Trong thời gian này, vùng đã thu hồi không phân biệt được với vùng bị mất, nên bit 3 có thể bật và FETCH vào vùng đó trả STORAGE_ERROR. Mất toàn bộ meta mà log còn thì vẫn mở được: `journal_id` và số sector lấy từ header.
 
-Chỉ tạo `journal_id` mới khi flash trống và không còn dấu vết nhật ký cũ, hoặc khi kỹ thuật viên yêu cầu.
+Việc mở nhật ký không bao giờ tự tạo nhật ký. Chỉ tạo `journal_id` mới, bằng lệnh riêng của ứng dụng, khi flash trống và không còn dấu vết nhật ký cũ, hoặc khi kỹ thuật viên yêu cầu. Việc tạo ghi ý định vào meta trước khi xóa dữ liệu cũ, nên mất điện giữa chừng thì làm tiếp được.
+
+`nor_ring` có chế độ duyệt chỉ đọc, dùng được cả khi không mở được nhật ký. Chế độ này không bao giờ ghi hay xóa.
 
 ## 6. Hợp đồng gateway
 

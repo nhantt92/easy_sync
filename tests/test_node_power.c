@@ -131,7 +131,7 @@ static void fresh(void)
 typedef struct {
     unsigned char sram[sizeof sram], gw[sizeof gw];
     uint64_t confirmed, high_water;
-    unsigned char medium[4096];
+    unsigned char medium[8192];
 } world_t;
 static void save(world_t *w)
 {
