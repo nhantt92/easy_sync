@@ -4,6 +4,7 @@
 
 easy_sync_nor_ring_t ring;
 easy_sync_nor_ring_config_t ring_cfg;
+uint8_t ring_record_bytes = 48;
 unsigned fx_calls, fx_writes;
 void (*fx_on_write)(void);
 
@@ -12,6 +13,7 @@ void ring_new(uint32_t sector_bytes, uint16_t meta_sectors, uint16_t log_sectors
 {
     uint16_t log_first = (uint16_t)(meta_sectors + 2u);
     nor_new(sector_bytes, (uint16_t)(log_first + log_sectors + 1u), 1, meta_sectors, log_first, log_sectors);
+    nor.slot_bytes = ring_record_bytes <= 48 ? 64 : ring_record_bytes <= 112 ? 128 : 256;
     memset(&ring_cfg, 0, sizeof ring_cfg);
     ring_cfg.flash = &nor_flash;
     ring_cfg.flash_ctx = &nor;
@@ -21,8 +23,8 @@ void ring_new(uint32_t sector_bytes, uint16_t meta_sectors, uint16_t log_sectors
     ring_cfg.meta_sectors = meta_sectors;
     ring_cfg.log_first = log_first;
     ring_cfg.log_sectors = log_sectors;
-    ring_cfg.record_bytes = 48;
-    ring_cfg.nearly_full_records = sector_bytes / 64u - 1u;
+    ring_cfg.record_bytes = ring_record_bytes;
+    ring_cfg.nearly_full_records = sector_bytes / nor.slot_bytes - 1u;
     ring_init();
 }
 void ring_init(void)
@@ -35,8 +37,12 @@ void ring_create(uint64_t journal_id, uint64_t floor)
 {
     int e;
     unsigned long erases;
+    uint64_t old;
+    CHECK(easy_sync_nor_ring_open(&ring, NULL, 0) != EASY_SYNC_NOR_OPEN_RETRY);
+    old = ring_info().journal_id;
+    if (ring_info().result == EASY_SYNC_NOR_OPEN_OK && old == journal_id && ring_status().newest_seq == floor) return;    /* was finished */
     nor.may_destroy = 1;
-    CHECK(easy_sync_nor_ring_create_begin(&ring, journal_id, floor) == EASY_SYNC_STORE_OK);
+    CHECK(easy_sync_nor_ring_create_begin(&ring, journal_id, floor, old ? old : EASY_SYNC_NOR_DESTROY_UNKNOWN) == EASY_SYNC_STORE_OK);
     do {
         erases = nor.erases;
         e = easy_sync_nor_ring_create_step(&ring);

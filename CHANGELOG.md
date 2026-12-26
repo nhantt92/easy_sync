@@ -33,7 +33,7 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - Mục 5.2: backend bật flag bit 0 khi đọc lỗi phần cứng.
   - Mục 6.2: làm lại lệnh đã có kết quả thì dùng `request_id` mới; trả lời trễ; giữ token khi BUSY lâu; chống quay vòng.
   - Mục 6.3: record sai CRC32 dùng chung bộ đếm thử lại và lưu bền bản thô.
-- Thêm `adapters/nor_ring`: nhật ký trên SPI NOR (S4A, chạy trên NOR mô phỏng, chưa thử chip thật). Chỉ hỗ trợ `record_bytes = 48`.
+- Thêm `adapters/nor_ring`: nhật ký trên SPI NOR (S4A, chạy trên NOR mô phỏng, chưa thử chip thật).
 - Viết lại mục 5.3, 5.4 của đặc tả cho `nor_ring`, không đổi wire version:
   - Vị trí và số sector theo cấu hình, bỏ layout W25Q16 cố định. Định dạng từng byte của slot, header, meta; có phiên bản định dạng.
   - CRC của slot tính thêm `device_id` và `journal_id`.
@@ -42,4 +42,13 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - Commit chưa ổn định sau mất điện; bỏ slot trống đầu tiên sau mỗi lần mở; sector hỏng; tạo nhật ký dở; duyệt chỉ đọc.
   - `newest_seq` tính cả `first_seq` của đuôi. Log trống mà meta có `acked_seq > 0` cũng là mất dữ liệu.
   - Kiểm tra JEDEC là việc của ứng dụng.
+- `nor_ring`, sau khi đối chiếu lại S4A:
+  - Hỗ trợ `record_bytes` 1–202, slot 64, 128 hoặc 256 byte. Định dạng với 48 byte không đổi.
+  - **Đổi API:** `easy_sync_nor_ring_create_begin` thêm tham số `destroy`, và phải gọi `open` trước. Từ chối hủy record chưa ACK hoặc flash lạ nếu không có quyền. Bỏ `EASY_SYNC_NOR_RECORD_BYTES`, thêm `EASY_SYNC_NOR_RECORD_MAX`, `EASY_SYNC_NOR_SLOT_MAX`; `export_record_t` có `record_bytes`.
+  - `info` thêm `faults` (lý do bật bit 0) và `append_ok`; `journal_id` báo cả nhật ký của thiết bị khác.
+  - Thêm ảnh flash mẫu `vectors/nor_ring_v1_record48.hex` và test `nor_image`, để phát hiện khi định dạng bị đổi.
+  - Sửa: header dở phía sau đuôi có thể sống lại và làm khuất record ghi sau đó.
+  - Sửa: `create` tính `generation` cả bản meta của thiết bị khác, không xóa sector giữ bản mới nhất trước khi bản "đang tạo" chắc chắn; làm tiếp việc tạo dở thì ghi lại bản đó.
+  - Sửa: slot có `seq ≤ acked_seq` không còn bị giết khi không có mốc.
+  - Sửa: dấu "không tin được" của slot và lỗi đọc được xóa khi sector đã xóa hoặc bị loại.
 - Mục 5.2: tách lỗi phần cứng khỏi record hỏng; `append` được xóa tối đa một sector.

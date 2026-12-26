@@ -9,10 +9,12 @@
 
 extern easy_sync_nor_ring_t ring;
 extern easy_sync_nor_ring_config_t ring_cfg;
+extern uint8_t ring_record_bytes;  /* for ring_new, 48 */
 
 /* New blank chip and a closed ring. meta 1..meta, a foreign sector on each side. */
 void ring_new(uint32_t sector_bytes, uint16_t meta_sectors, uint16_t log_sectors);
 void ring_init(void);              /* RAM is new, as after a reset */
+/* With the permission to destroy what is there, whatever it is. */
 void ring_create(uint64_t journal_id, uint64_t floor);
 easy_sync_nor_open_t ring_open(uint64_t mark);     /* mark of the journal in use */
 easy_sync_nor_open_t ring_open_unmarked(void);

@@ -28,8 +28,8 @@ typedef struct {
     const easy_sync_nor_flash_t *flash;
     void *flash_ctx;
     uint64_t device_id;
-    uint8_t  record_bytes;        /* bản này chỉ nhận 48 */
-    uint32_t sector_bytes;        /* lũy thừa của 2, từ 256; thật là 4096 */
+    uint8_t  record_bytes;        /* 1..202 */
+    uint32_t sector_bytes;        /* lũy thừa của 2, ít nhất 4 slot; thật là 4096 */
     uint16_t meta_first, meta_sectors;   /* ít nhất 2, khuyến nghị 4 */
     uint16_t log_first,  log_sectors;    /* ít nhất 4 */
     uint16_t ready_sectors;       /* số sector sẵn cần giữ, mặc định 1 */
@@ -51,9 +51,9 @@ Bên gọi phải bảo đảm:
 | Hàm | Việc | Xóa sector |
 |---|---|---|
 | `open(marks, count)` | Mở nhật ký. `marks` là các cặp `{journal_id, seq}`: `high_water`, `base_seq`. Mốc có `seq = 0` vẫn hợp lệ: nhật ký đó chưa từng công bố record nào | Tối đa 1, chỉ sector meta kế tiếp, chỉ khi mở được (3.6) |
-| `create_begin(journal_id, floor)`, `create_step()` | Tạo nhật ký, từng bước | Tối đa 1 mỗi bước |
+| `create_begin(journal_id, floor, destroy)`, `create_step()` | Tạo nhật ký, từng bước. `destroy` là quyền hủy (3.7) | Tối đa 1 mỗi bước |
 | `confirm_loss()` | Xác nhận mất dữ liệu, giữ `journal_id`, sàn lấy từ lần `open` vừa rồi | Tối đa 1 |
-| `info(out)` | Chỉ đọc RAM: kết quả mở, `journal_id` tìm thấy, trạng thái record cuối (mục 3.6) | Không |
+| `info(out)` | Chỉ đọc RAM: kết quả mở, `journal_id` tìm thấy, trạng thái record cuối (mục 3.6), lý do bật bit 0 và `append_ok` (mục 4) | Không |
 | `stats(out)` | Chỉ đọc RAM: số record đang lưu, chưa ACK, còn trống, số sector hỏng, số lần `append` phải tự xóa sector từ khi mở | Không |
 | `export_begin`, `export_next` | Duyệt chỉ đọc (mục 5.1). Nhận riêng hàm `read`, không có `program` và `erase` để gọi | Không |
 
@@ -65,18 +65,28 @@ Số nguyên là **little-endian**, mã hóa từng trường, không ép struct
 
 ### Slot record
 
-Slot 64 byte, không bao giờ vượt trang 256 byte. **Bản này chỉ hỗ trợ `record_bytes = 48`**; giá trị khác bị từ chối lúc init.
+`record_bytes` từ 1 tới 202. Cỡ slot **S** là lũy thừa của 2 nhỏ nhất chứa đủ `record_bytes + 16`, tối thiểu 64. Slot không bao giờ vượt trang 256 byte. Sector phải chứa ít nhất 4 slot.
+
+| `record_bytes` | S | Record mỗi sector 4 KB |
+|---|---:|---:|
+| 1–48 | 64 | 63 |
+| 49–112 | 128 | 31 |
+| 113–202 | 256 | 15 |
 
 | Byte | Trường |
 |---:|---|
 | 0 | `seq` u64 |
-| 8 | record 48 byte |
-| 56 | CRC32 |
-| 60 | commit |
+| 8 | record, rồi byte 0 cho tới CRC |
+| S − 8 | CRC32 |
+| S − 4 | commit |
 
-**CRC tính trên `device_id`, `journal_id`, rồi tới byte 0–55.** Hai ID không ghi vào slot. Nhờ vậy, một slot tự chứng minh nó thuộc nhật ký nào, kể cả khi header sector hỏng. (Mục 11, điểm 2.)
+**CRC tính trên `device_id`, `journal_id`, rồi tới byte 0 đến S − 9.** Hai ID không ghi vào slot. Nhờ vậy, một slot tự chứng minh nó thuộc nhật ký nào, kể cả khi header sector hỏng. (Mục 11, điểm 2.)
 
-### Header sector log (slot đầu, 64 byte đầu)
+Với 48 byte: CRC ở 56, commit ở 60, giống hệt bản đầu của S4A. Đã so ảnh flash của hai bản sau 14.106 thao tác, giống nhau từng byte.
+
+### Header sector log (64 byte đầu của slot đầu)
+
+Header và bản ghi meta **luôn dài 64 byte**, không theo cỡ slot. Nhờ vậy, cấu hình `record_bytes` khác vẫn đọc được chúng và báo đúng `GEOMETRY`. Phần còn lại của slot đầu để trắng.
 
 | Byte | Trường |
 |---:|---|
@@ -161,9 +171,16 @@ Sector kế tiếp là sector vật lý ngay sau đuôi, bỏ qua sector trong d
 | # | Thao tác | Mất điện ở bước này |
 |---|---|---|
 | 1 | Nếu chưa sẵn: chuẩn bị sector (3.3). Không được thu hồi thì trả FULL | Xem 3.3 |
-| 2 | P header byte 4–59 | Header hỏng, không có record: sector bẩn |
+| 2 | P header byte 0–59, gồm cả dấu `ERASED` | Header hỏng, không có record: sector bẩn |
 | 3 | R, P commit | Đọc đúng ít nhất một lần thì củng cố, thành đuôi trống. Không thì sector bẩn |
 | 4 | R header | Đuôi trống. `newest_seq` vẫn ≥ `first_seq − 1` |
+
+**Header có CRC và commit đúng là sector dữ liệu, bất kể dấu `ERASED`.** Dấu này chỉ có nghĩa với sector chưa mở. Nó được ghi lại cùng header để không còn bit chưa ổn định.
+
+**Header dở phía sau đuôi.** Đuôi có thể bị bỏ khi còn slot trống (4 slot lỗi liên tiếp). Mất điện lúc ghi commit của header kế tiếp thì lần mở sau có thể quay lại ghi vào đuôi cũ. Nếu để yên, header dở về sau đọc đúng lại, mang cùng `first_seq` với record vừa ghi, và làm khuất các record đó. Vì vậy, khi mở:
+
+1. Xem sector ngay sau đuôi. Header không trắng, và không hợp lệ hoặc có `first_seq` lớn hơn mọi record trong log, là header dở: ghi 0 cả 64 byte, đọc lại 16 lần.
+2. Không về hẳn 0 thì lần `append` kế tiếp phải xóa sector đó trước khi ghi vào đuôi.
 
 Nếu `newest_seq` lấy từ sàn và cao hơn số quét được, lần append đầu luôn mở **sector mới** với `lost_through = first_seq − 1`. Phần còn trống của đuôi cũ bị bỏ, tối đa 62 slot cho mỗi lần mất dữ liệu.
 
@@ -219,7 +236,7 @@ Khi đang khóa vì UNSURE, `maintain` trả lỗi và không làm gì.
 5. Quét slot ở đuôi: củng cố record cuối và commit của header; giết mọi slot dở.
 6. Đọc lại các chỗ vừa ghi.
 7. `newest_seq = max(quét được, first_seq của đuôi − 1, mốc có journal_id khớp, acked_seq)`.
-8. `acked_seq > 0`: ghi một bản meta mới. Bản đang dùng có thể là bản từng bị giết dở, đọc đúng lúc này rồi hỏng về sau. Ghi mới thì mọi việc dựa vào ACK (thu hồi, trả OK cho gateway) đều dựa trên bản chắc chắn. Sector meta hết chỗ thì xóa sector kế tiếp ngay tại đây: khoảng 63 lần khởi động một lần. Ghi lỗi thì vẫn mở, `persist_ack` hoặc `maintain` làm lại.
+8. `acked_seq > 0`: ghi một bản meta mới. Bản đang dùng có thể là bản từng bị giết dở, đọc đúng lúc này rồi hỏng về sau. Ghi mới thì mọi việc dựa vào ACK (thu hồi, trả OK cho gateway) đều dựa trên bản chắc chắn. Sector meta hết chỗ thì xóa sector kế tiếp ngay tại đây: khoảng 31 lần khởi động một lần, vì mỗi lần mở dùng hai chỗ (một chỗ bị nghi ngờ, một bản ghi mới). Ghi lỗi thì vẫn mở, `persist_ack` hoặc `maintain` làm lại.
 9. Công bố trạng thái.
 
 **Không công bố gì trước khi các bước trên xong.** Mất điện trong lúc mở, kể cả nhiều lần, chỉ dẫn tới làm lại từ đầu: củng cố và giết đều chạy lại được.
@@ -250,6 +267,19 @@ Slot không hợp lệ được đọc lại tới khi ba lần liên tiếp gi�
 - **Header của đuôi:** củng cố và đọc 16 lần. Không ổn định mà sector chưa có gì: ghi 0 header, sector thành bẩn, đuôi lùi về sector trước. Header không về 0 được thì không ghi gì thêm vào sector đó, lần append sau xóa nó. Đã có record thì để nguyên, vì record tự chứng minh được (mục 6).
 - **Bản meta mới nhất:** củng cố và đọc 16 lần. Ổn định hay không cũng ghi lại một bản mới (bước 8).
 
+**Bảng quyết định cho slot ở đuôi có thân và CRC đúng, commit sai.** `P` = max(mốc khớp `journal_id`, `acked_seq`). Slot có `seq` không lớn hơn record đã thấy trước nó trong đuôi là bản thừa: giết.
+
+| Commit đọc 16 lần | `seq ≤ P`: đã công bố | Không có mốc, `seq > acked_seq`: không biết | Có mốc, `seq > P`: chưa công bố |
+|---|---|---|---|
+| Mọi bit 1 của commit còn nguyên (chưa ghi, hoặc ghi dở) | **Cứu**: ghi lại thân và commit, kiểm 16 lần | **Cứu** | Giết, dùng lại `seq` |
+| Đúng 1 bit đã rơi về 0 (ô hỏng) | Giữ `seq`, báo không đọc được, không giết | Giữ `seq`, báo không đọc được | Giết, dùng lại `seq` |
+| Từ 2 bit rơi về 0, chưa chết hẳn (việc giết bị cắt) | Giữ `seq`, báo không đọc được, không giết | Giết nốt, dùng lại `seq` | Giết nốt, dùng lại `seq` |
+| Chết hẳn | Giữ `seq` nhờ sàn `P` | Dùng lại `seq` | Dùng lại `seq` |
+
+- Cứu mà 16 lần đọc vẫn không ổn định: giữ `seq`, báo không đọc được.
+- Giết mà không về hẳn 0: giữ `seq`, báo không đọc được.
+- Cột giữa, dòng 3: chỉ slot chưa công bố mới từng bị giết, nên giết nốt là an toàn.
+
 **Slot trống đầu tiên sau mỗi lần mở bị nghi ngờ:** có thể mất điện đúng lúc vừa bắt đầu ghi nó, đọc vẫn ra `0xFF` nhưng bit chưa ổn định. Lần `append` đầu tiên sau khi mở sẽ giết slot này rồi ghi vào slot kế. Làm lúc `append`, không làm lúc mở, để reset liên tục không ăn hết log. Meta làm tương tự ở lần ACK đầu.
 
 Sector sẵn kế tiếp luôn bị nghi ngờ, vì sau nhiều lần cắt điện cả hai chỗ đều có thể dở dang (3.3).
@@ -265,10 +295,28 @@ Sector sẵn kế tiếp luôn bị nghi ngờ, vì sau nhiều lần cắt đi�
 | 5 | Ghi bản "đang dùng", `acked_seq = 0` | `CREATING` hoặc mở được |
 
 - `CREATING` thì gọi `create_begin` với cùng `journal_id` và sàn để làm tiếp. `info` trả hai giá trị này.
-- Bước 1 phải xóa meta trước khi ghi ý định. Nếu meta cũ còn slot trống và thuộc đúng thiết bị, ghi ý định vào slot trống đó và không xóa trước.
+- **`generation` của bản "đang tạo" lớn hơn mọi bản meta hợp lệ đang có**, kể cả của thiết bị khác và kể cả bản có thân đúng mà commit sai.
+- **Bước 1 không bao giờ xóa sector đang giữ bản meta mới nhất**, dù bản đó của ai. Sector ấy chỉ bị xóa ở bước 2, sau khi bản "đang tạo" đã đọc lại đúng.
+- **Làm tiếp việc tạo dở luôn bắt đầu lại từ bước 1** với một bản "đang tạo" mới. Bản cũ có thể chỉ tình cờ đọc đúng rồi hỏng sau khi meta khác đã bị xóa.
 - Có sector không xóa được: log thì đưa vào danh sách hỏng sau 3 lần; meta thì `create` thất bại, vì bản cũ trong đó có thể bị đọc nhầm sau này.
 - **Bản "đang tạo" chỉ được tin khi log chưa có record nào của nhật ký đó.** Nếu bản "đang dùng" hỏng trước lần ACK đầu, bản "đang tạo" cũ hơn lại thành bản mới nhất. Tin nó thì ứng dụng sẽ tạo đè lên dữ liệu. Có record tức là việc tạo đã xong: mở bình thường với `acked_seq = 0`.
-- `journal_id` ngẫu nhiên, khác 0, do ứng dụng cấp.
+- `journal_id` ngẫu nhiên, khác 0 và khác `UINT64_MAX`, do ứng dụng cấp.
+
+**Quyền hủy.** `create_begin` dựa vào kết quả `open` gần nhất. Bị từ chối thì trả CLOSED, không ghi gì, nhật ký đang mở vẫn dùng tiếp được.
+
+| Kết quả mở | `destroy = 0` | `destroy` đúng |
+|---|---|---|
+| Chưa mở, `RETRY`, hoặc đang khóa vì UNSURE | Từ chối | Từ chối: phải mở lại trước |
+| `EMPTY`, `LOST` | Được | Được |
+| `CREATING`, cùng `journal_id` và sàn | Được, làm tiếp | Được |
+| `CREATING`, giá trị khác | Từ chối | Được |
+| `OK`, mọi record đã ACK | Được | Được |
+| `OK`, còn record chưa ACK | Từ chối | Được |
+| `FOREIGN`, `GEOMETRY`, `MIXED`, `UNKNOWN`, `VERSION` | Từ chối | Được |
+
+- Giá trị đúng của `destroy` là `journal_id` mà `info` báo, kể cả của thiết bị khác. `info` báo 0 (không đọc được ID) thì dùng `EASY_SYNC_NOR_DESTROY_UNKNOWN` = `UINT64_MAX`.
+- `VERSION` không có trong yêu cầu, tôi thêm vào nhóm phải có quyền.
+- Không cho tạo mới bằng chính `journal_id` của nhật ký còn record. Mất điện giữa chừng thì record cũ trông như record mới.
 
 ### 3.8 Xác nhận mất dữ liệu
 
@@ -298,6 +346,24 @@ Sector sẵn kế tiếp luôn bị nghi ngờ, vì sau nhiều lần cắt đi�
 - Bit 0 nhớ địa chỉ lỗi. Mọi `read`, `next_readable`, `append`, `maintain` sau đó thử lại địa chỉ này trước; đọc được thì tắt bit.
 - Nếu chỉ riêng slot đó vẫn đọc khác nhau qua 3 lần thử ở các lần gọi khác nhau, trong khi header cùng sector đọc ổn định, thì chuyển thành BAD và tắt bit 0. Nếu không, một slot hỏng sẽ giữ bit 0 mãi.
 - Lỗi đọc khi `open`: trả `RETRY`, trạng thái NOT_READY, **không giết slot, không coi là trống**.
+
+### Lý do bật bit 0 và khả năng append
+
+`info` trả hai trường, luôn mới, chỉ đọc RAM:
+
+| `faults` | Nghĩa | Chặn append |
+|---|---|---|
+| `READ` 0x01 | Một chỗ không đọc được | **Không** |
+| `UNSURE` 0x02 | Append trả UNSURE | Có, tới khi mở lại |
+| `ACK` 0x04 | Chưa ghi được dấu ACK | Không |
+| `CHIP` 0x08 | Xóa lỗi ở nhiều sector | Chỉ khi hết chỗ đã xóa |
+| `LIST` 0x10 | Danh sách sector hỏng đầy | Không |
+| `META` 0x20 | Dưới 2 sector meta tốt | Không |
+
+- `append_ok` = 1: lần append kế tiếp dự kiến được. Ứng dụng dùng trường này để quyết định khóa, không dùng bit 0.
+- `append_ok` = 0 khi nhật ký chưa mở, đang khóa vì UNSURE, hết chỗ, hoặc cần chỗ mới mà không xóa được. `maintain` vẫn thử lại; xóa được thì trường này về 1.
+- Lỗi đọc một record cũ không bao giờ làm append từ chối.
+- Sector chứa chỗ lỗi được xóa hoặc bị loại thì lý do `READ` tắt, và các slot "không tin được" trong đó được tính lại từ đầu.
 
 ### Cờ
 
@@ -342,7 +408,7 @@ Sector sẵn kế tiếp luôn bị nghi ngờ, vì sau nhiều lần cắt đi�
 
 ## 6. RAM và tìm kiếm
 
-RAM: một context cỡ cố định, gồm cấu hình, vài mốc (đuôi, sector cũ nhất, sector chứa record cuối), danh sách 10 sector hỏng, và một buffer một slot cộng 16 byte. Mục tiêu **không quá 512 byte**, test kiểm tra `sizeof`. Thực tế trên Cortex-M4: **352 byte**, bộ duyệt chỉ đọc 172 byte; code 11.472 byte (`-Os`), 13.932 byte (`-O2`), không có biến tĩnh; khung stack lớn nhất 200 byte (`open`, `-Os`). Không có mảng nào theo số sector.
+RAM: một context cỡ cố định, gồm cấu hình, vài mốc (đuôi, sector cũ nhất, sector chứa record cuối), danh sách 10 sector hỏng, và một buffer một slot cộng 16 byte. Mục tiêu không quá 640 byte (buffer đủ cho slot 256 byte), test kiểm tra `sizeof`. Thực tế trên Cortex-M4: **568 byte**, bộ duyệt chỉ đọc 368 byte; code 12.772 byte (`-Os`), 15.856 byte (`-O2`), không có biến tĩnh; khung stack lớn nhất 192 byte (`open`, `-Os`). Không có mảng nào theo số sector.
 
 ### Thứ tự vật lý
 
@@ -445,7 +511,8 @@ Diễn đàn linux-mtd có người gặp bit đọc lúc được lúc không s
 
 | Nhóm | Nội dung |
 |---|---|
-| Định dạng | Byte cố định của slot, header, meta; `record_bytes` khác 48 bị từ chối; phiên bản lạ |
+| Định dạng | Byte cố định của slot, header, meta; `record_bytes` 1, 48, 49, 112, 113, 202; 0 và 203 bị từ chối; phiên bản lạ |
+| Ảnh mẫu | `vectors/nor_ring_v1_record48.hex`, do bản đầu của S4A ghi: có quay vòng, sàn, slot chết, sector hỏng, sector sẵn. `test_nor_image` duyệt, mở, đọc mọi record rồi ghi tiếp |
 | Cắt điện | Tại **mọi** program và erase của append, mở sector, ACK, chuyển sector meta, `maintain`, `open`, `create`, `confirm_loss`. Mỗi điểm thử mọi kiểu dở và mọi chính sách đọc bit |
 | Cắt lần 2, lần 3 | Trong lúc phục hồi, tại mọi thao tác. Vòng ba tầng chạy trên hình học nhỏ |
 | Log | Quay vòng ≥ 3 lần; đầy; ACK rồi ghi tiếp; slot chết ở mọi vị trí; record hỏng giữa log |
@@ -497,11 +564,20 @@ SPI 10,5 MHz: 0,76 µs mỗi byte, đọc 64 byte mất 52 µs. **Đây là tín
 | Mở, 496 sector | 70 ms | 80 ms |
 | Mở, 2.032 sector | 145 ms | 155 ms |
 | Mở, 4.080 sector | 250 ms | 260 ms |
-| Mở, khi phải xóa sector meta (khoảng 63 lần khởi động một lần) | thêm 49 ms | thêm 410 ms |
+| Mở, khi phải xóa sector meta (khoảng 31 lần khởi động một lần) | thêm 49 ms | thêm 410 ms |
 | Kiểm tra trắng toàn bộ, 2.032 sector | 6,5 s | 6,5 s |
 | Tạo nhật ký khi 2.032 sector đều có dữ liệu | 1,6 phút | 14 phút |
 
 Nếu mỗi lần đọc tốn thêm 20 µs phần mềm thì mở 2.032 sector thêm khoảng 50 ms.
+
+**Khởi động lại liên tục.** Việc xóa lại sector sẵn nằm ở `maintain` (hoặc ở `append` khi thật sự cần chỗ), **không ở `open`**.
+
+| Khởi động lại mỗi giây, cả ngày | Số lần xóa | Tới 100.000 lần |
+|---|---|---|
+| Gọi `maintain` ngay sau mỗi lần mở | 86.400 lần, trên cùng một sector log | Khoảng 28 giờ |
+| Chỉ mở, không gọi `maintain` | Log: 0. Meta: khoảng 2.700, chia cho 4 sector | Khoảng 150 ngày |
+
+Vì vậy ứng dụng chỉ gọi `maintain` sau khi đã chạy ổn định 60 giây. `test_restarts` mở lại 1.000 lần: log 0 lần xóa, meta 31 lần.
 
 **Độ bền ở 1.000 record mỗi ngày** (365.000 mỗi năm, 63 record một sector):
 
@@ -540,6 +616,7 @@ Meta mòn nhanh nhất nhưng vẫn đủ. ACK theo lô 4 record thì còn kho�
 Chạy trong **mọi** test dùng `nor_ring`, test hỏng ngay khi vi phạm:
 
 - program, erase ngoài hai vùng được cấp; program vượt trang; program cần đổi bit 0 thành 1, hoặc đặt 1 lên bit chưa ổn định;
+- xóa sector meta đang giữ bản mới nhất, bất kể của thiết bị nào, kể cả trong lúc `create`;
 - ghi 0 header hoặc xóa sector có record chưa ACK, hoặc có record mới nhất. Lớp này tự giải mã flash và tự lấy mốc ACK từ meta, không hỏi `nor_ring`. Chỉ tắt trong lúc `create`;
 - bất kỳ program hay erase nào khi đang ở chế độ chỉ đọc.
 
@@ -568,13 +645,17 @@ Mỗi bước đạt mới sang bước sau.
 | 3. ACK và meta | Đạt (`test_nor_ring`) |
 | 4. Quay vòng và `maintain` | Đạt (`test_nor_ring`, gồm 496, 1.008, 2.032, 4.080 sector) |
 | 5. Sector hỏng | Đạt (`test_nor_ring`) |
-| 6. Cắt điện mọi điểm | Đạt (`test_nor_power`): 120 trạng thái của vòng × 3 chế độ, 24.000 lượt ngẫu nhiên, tạo nhật ký, 496 và 2.032 sector |
+| 6. Cắt điện mọi điểm | Đạt (`test_nor_power`): 120 trạng thái của vòng × 3 chế độ, 24.000 lượt ngẫu nhiên, tạo nhật ký, bỏ đuôi vì slot lỗi, năm cỡ record khác, 496 và 2.032 sector |
 | 7. Chạy lại test S3a, S3b | Đạt: mọi test node và master chạy hai lần, với backend RAM và với `nor_ring` (`_nor`) |
 
 Kết quả ngày 26/12/2026, bản cuối của `nor_ring`:
 
-- Lượt quét đầy đủ: 9.007.508 lần cắt thứ nhất, 11.477.833 lần thứ hai (đang phục hồi), 16.334.970 lần thứ ba. 27.952.324 lượt phục hồi, không lỗi.
-- Cài 43 lỗi cố ý vào `nor_ring`: bộ test bắt được cả 43. Lượt đầu để lọt 9 lỗi, nên đã thêm `test_settles`, `test_brown_out`, `test_single_rules` và một trường hợp trong `test_chip_fault`.
+- Lượt quét đầy đủ, 184 phần: 10.850.767 lần cắt thứ nhất, 14.077.219 lần thứ hai (đang phục hồi), 20.160.799 lần thứ ba. 34.418.307 lượt phục hồi, không lỗi. Gồm đủ 120 trạng thái × 3 chế độ, 24.000 lượt ngẫu nhiên, tạo nhật ký, 24 trạng thái bỏ đuôi × 2 chế độ, và một phần các trạng thái cho record 1, 49, 112, 113, 202 byte.
+- `ctest`: 126/126 với GCC và Clang, mỗi trình biên dịch một bản thường và một bản ASan + UBSan.
+- Cài 70 lỗi cố ý vào `nor_ring`: bộ test bắt được cả 70, trong đó có việc cài lại từng lỗi đã sửa sau khi đối chiếu S4A.
+  - Lượt đầu của S4A (43 lỗi) để lọt 9, nên đã thêm `test_settles`, `test_brown_out`, `test_single_rules` và một trường hợp trong `test_chip_fault`.
+  - Lượt đầu của phần đối chiếu để lọt 5, nên đã thêm `test_cut_header` và thêm trường hợp trong `test_init`, `test_erased_mark`, `test_create_guard`.
+  - `create_begin` có hai lớp giữ sector meta mới nhất: chọn sector bắt đầu, và loại sector đó khi tìm. Bỏ riêng lớp thứ hai không đổi hành vi, nên lỗi cài là bỏ cả hai.
 - Trong ctest chỉ chạy 4 trong 120 trạng thái cho mỗi chế độ. Quét đủ thì gọi `test_nor_power <chế độ> <phần> <tổng số phần>`.
 
 Chưa làm, thuộc S4B: driver thật, đo thời gian, cắt điện trên chip thật.

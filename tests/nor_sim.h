@@ -31,6 +31,7 @@ typedef enum {
 
 typedef struct {
     uint32_t sector_bytes, sectors;
+    uint32_t slot_bytes;           /* of a record, 64 after nor_new */
     uint16_t meta_first, meta_sectors, log_first, log_sectors;
     nor_torn_t torn;
     nor_policy_t policy;

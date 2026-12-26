@@ -36,7 +36,7 @@ static void report(void)
 static void make(uint8_t *p, uint64_t id)
 {
     unsigned i;
-    for (i = 0; i < 48; ++i) p[i] = (uint8_t)(id * 2654435761u >> i % 4u * 8u) ^ (uint8_t)(i * 7u) ^ (uint8_t)id;
+    for (i = 0; i < ring_record_bytes; ++i) p[i] = (uint8_t)(id * 2654435761u >> i % 4u * 8u) ^ (uint8_t)(i * 7u) ^ (uint8_t)id;
 }
 static void stored(uint64_t seq)
 {
@@ -58,7 +58,7 @@ static void ack(uint64_t seq);
 static void recover(void);
 static void sell(void)
 {
-    uint8_t r[48];
+    uint8_t r[202];
     uint64_t seq = 0;
     int e, tries = 0;
     if (!w.pending) { w.sale = w.sales + 1000u; w.base = ring_status().newest_seq; w.pending = 1; }
@@ -87,15 +87,15 @@ static void ack(uint64_t seq)
 static int killed_half(uint64_t seq)
 {
     uint32_t a;
-    for (a = nor.log_first * nor.sector_bytes; a < (uint32_t)(nor.log_first + nor.log_sectors) * nor.sector_bytes; a += 64)
-        if (a % nor.sector_bytes && nor_get64(nor_raw(a)) == seq && nor_unstable(a + 60, 4)) return 1;
+    for (a = nor.log_first * nor.sector_bytes; a < (uint32_t)(nor.log_first + nor.log_sectors) * nor.sector_bytes; a += nor.slot_bytes)
+        if (a % nor.sector_bytes && nor_get64(nor_raw(a)) == seq && nor_unstable(a + nor.slot_bytes - 4u, 4)) return 1;
     return 0;
 }
 /* Everything that was promised is there and nothing else is. */
 static void check_all(void)
 {
     easy_sync_store_status_t s = ring_status();
-    uint8_t got[48], want[48];
+    uint8_t got[202], want[202];
     uint64_t seq;
     int e;
     CHECK(s.newest_seq >= (marked ? w.high_water : 0) && s.acked_seq <= w.asked);
@@ -105,7 +105,7 @@ static void check_all(void)
         if (e == EASY_SYNC_STORE_IO && !nor.resettles) { ++retries; continue; }
         if (e == OK && w.id[seq]) {
             make(want, w.id[seq]);
-            CHECK(!memcmp(got, want, 48));
+            CHECK(!memcmp(got, want, ring_record_bytes));
         }
         if (w.id[seq] && e != OK && seq > w.asked) {
             /* Only a record that was the last one at a cut. Where bits settle, only one
@@ -123,7 +123,7 @@ static void recover(void)
 {
     easy_sync_nor_mark_t m[2];
     easy_sync_nor_ring_info_t i;
-    uint8_t got[48], want[48];
+    uint8_t got[202], want[202];
     uint64_t newest;
     easy_sync_nor_open_t o;
     int tries = 0;
@@ -155,7 +155,7 @@ static void recover(void)
     if (newest == w.base) return;                  /* never published: sell again */
     CHECK(newest == w.base + 1u || w.repeat || !marked);
     make(want, w.sale);
-    if (store.read(&ring, newest, got) == OK && !memcmp(got, want, 48)) { stored(newest); return; }
+    if (store.read(&ring, newest, got) == OK && !memcmp(got, want, ring_record_bytes)) { stored(newest); return; }
     w.base = newest;
     w.repeat = 1;                                  /* "possible duplicate" */
     ++repeats;
@@ -278,6 +278,7 @@ static void begin(uint32_t sector_bytes, uint16_t meta, uint16_t sectors)
     ring_new(sector_bytes, meta, sectors);
     ring_create(NOR_JOURNAL, 0);
 }
+static uint32_t small_sector(void) { return ring_record_bytes <= 48 ? 256 : ring_record_bytes <= 112 ? 512 : 1024; }
 /* Small log: every position in the ring, then on with cuts. */
 static void small(unsigned shard, unsigned shards, int hard, unsigned modes2, unsigned modes3)
 {
@@ -285,7 +286,7 @@ static void small(unsigned shard, unsigned shards, int hard, unsigned modes2, un
     for (cell = shard; cell < 120; cell += shards) {   /* 30 positions, 4 kinds of work */
         filled = cell % 30u;
         work_kind = cell / 30u;
-        begin(256, 4, 4);
+        begin(small_sector(), 4, 4);
         nor.resettles = !hard;
         for (i = 0; i < filled; ++i) {
             sell();
@@ -311,12 +312,12 @@ static void creation(void)
     static saved_t start, one;
     static unsigned long a, b;
     static unsigned m, turn, before;
-    uint8_t r[48], got[48];
+    uint8_t r[202], got[202];
     uint64_t seq;
     unsigned i;
     for (before = 0; before < 4; ++before) {       /* blank, a journal, a stranger's, rubbish */
         begin(256, 4, 4);
-        for (i = 0; before && i < 11; ++i) sell();
+        for (i = 0; before && i < 11; ++i) { sell(); if (before == 2) ack(i / 2u); }
         if (before == 2) ring_cfg.device_id ^= 9u;
         if (before == 3) for (i = 256; i < 10 * 256; ++i) if (i < 5 * 256 || i >= 6 * 256) *nor_raw(i) = (uint8_t)(i * 7u);
         if (!before) memset(nor_raw(0), 0xFF, nor.sectors * 256u);
@@ -340,8 +341,20 @@ static void creation(void)
                         CHECK(before == 1);        /* not begun: nothing is missing */
                         for (seq = 1; seq <= 11; ++seq) {
                             make(r, w.id[seq]);
-                            CHECK(store.read(&ring, seq, got) == OK && !memcmp(got, r, 48));
+                            CHECK(store.read(&ring, seq, got) == OK && !memcmp(got, r, ring_record_bytes));
                         }
+                    }
+                    if (o == EASY_SYNC_NOR_OPEN_FOREIGN) { /* not begun: the stranger still has it all */
+                        CHECK(before == 2);
+                        ring_cfg.device_id ^= 9u;
+                        ring_init();
+                        CHECK(ring_open(11) == EASY_SYNC_NOR_OPEN_OK && ring_status().acked_seq >= 5);
+                        for (seq = 6; seq <= 11; ++seq) {
+                            make(r, w.id[seq]);
+                            CHECK(store.read(&ring, seq, got) == OK && !memcmp(got, r, ring_record_bytes));
+                        }
+                        ring_cfg.device_id ^= 9u;
+                        load(&one);
                     }
                     if (o == EASY_SYNC_NOR_OPEN_CREATING) CHECK(ring_info().journal_id == 77 && ring_info().floor == new_floor);
                     ring_init();
@@ -353,7 +366,7 @@ static void creation(void)
                     make(r, 5);
                     CHECK(store.append(&ring, r, &seq) == OK && seq == new_floor + 1u);
                     ring_init();
-                    CHECK(ring_open_unmarked() == EASY_SYNC_NOR_OPEN_OK && store.read(&ring, seq, got) == OK && !memcmp(got, r, 48));
+                    CHECK(ring_open_unmarked() == EASY_SYNC_NOR_OPEN_OK && store.read(&ring, seq, got) == OK && !memcmp(got, r, ring_record_bytes));
                     ++runs;
                 }
             }
@@ -389,13 +402,78 @@ created:;
 
 /* ---- real sizes ----------------------------------------------------------------------- */
 /* Around the change of a sector, in the middle and where the ring closes. */
+/* The tail is given up because of failing slots, then the power goes while the next
+ * header is written, again while opening; then on. */
+static unsigned bad_bodies;
+static nor_fault_t spoil(nor_op_t op, uint32_t addr)
+{
+    if (op != NOR_PROGRAM || addr / nor.sector_bytes < nor.log_first || addr % nor.slot_bytes || !(addr % nor.sector_bytes) || !bad_bodies) return NOR_FINE;
+    --bad_bodies;
+    return NOR_SILENT;
+}
+static void two_sales(void) { sell(); sell(); }
+static void abandon(unsigned shard, unsigned shards, int hard)
+{
+    static saved_t start, one, two;
+    static unsigned long a, b, c;
+    static unsigned m, turn, filled;
+    uint8_t r[202];
+    uint64_t seq;
+    unsigned i;
+    uint16_t tail;
+    for (filled = shard; filled < 24; filled += shards) {      /* records in the tail: some, or none at all */
+        begin(small_sector() * 4u, 4, 4);
+        nor.resettles = !hard;
+        for (i = 0; i < filled; ++i) { sell(); if (i % 2u) ack(ring_status().newest_seq); }
+        tail = ring.tail;
+        nor.fault = spoil;
+        bad_bodies = 4;
+        make(r, 1);
+        for (i = 0; i < 4; ++i) CHECK(store.append(&ring, r, &seq) == EASY_SYNC_STORE_IO);
+        nor.fault = NULL;
+        CHECK(ring.tail_slot >= nor.sector_bytes / nor.slot_bytes || !ring.has_tail || ring.tail != tail || filled % 15u == 0);
+        free(start.image); start.image = NULL;
+        free(one.image); one.image = NULL;
+        free(two.image); two.image = NULL;
+        save(&start);
+        /* RAM still knows that the tail was given up: keep it for the first cut. */
+        {
+            static easy_sync_nor_ring_t ram;
+            ram = ring;
+            for (a = 0;; ++a)
+                for (m = 0; m < MODES; ++m) {
+                    load(&start);
+                    ring = ram;
+                    if (!cut(two_sales, a, m)) { check_all(); goto done; }
+                    if (m && !power_cut_was_write) break;
+                    ++cuts;
+                    save(&one);
+                    finish();
+                    for (b = 0;; ++b) {
+                        load(&one);
+                        if (!cut(recovery, b, turn++ % MODES)) break;
+                        ++cuts2;
+                        save(&two);
+                        finish();
+                        for (c = turn % 7u;; c += 7) {
+                            load(&two);
+                            if (!cut(recovery, c, turn++ % MODES)) break;
+                            ++cuts3;
+                            finish();
+                        }
+                    }
+                }
+        }
+done:;
+    }
+}
 static void large(uint16_t sectors)
 {
     static uint64_t shift;
     uint64_t n, target;
     static unsigned where;
     int e;
-    uint8_t r[48];
+    uint8_t r[202];
     uint64_t seq;
     for (where = 0; where < 3; ++where) {
         begin(4096, 4, sectors);
@@ -416,7 +494,7 @@ static void large(uint16_t sectors)
             static unsigned m, turn;
             static uint64_t t;
             unsigned long c = 0;
-            uint8_t got[48];
+            uint8_t got[202];
             unsigned k;
             static unsigned long total;
             t = target;
@@ -460,7 +538,7 @@ static void large(uint16_t sectors)
                     CHECK(ring_status().acked_seq == acked || ring_status().acked_seq == t);
                     for (seq = t - 3u; seq <= ring_status().newest_seq; ++seq) {
                         make(r, 5000u + seq);
-                        CHECK(store.read(&ring, seq, got) == OK && !memcmp(got, r, 48));
+                        CHECK(store.read(&ring, seq, got) == OK && !memcmp(got, r, ring_record_bytes));
                     }
                     for (seq = ring_status().newest_seq + 1u; seq < t + 80u; ++seq) {
                         uint64_t s2;
@@ -500,7 +578,7 @@ static void random_run(unsigned first, unsigned count, int hard)
     for (i = first; i < first + count; ++i) {
         srand(i);
         seed = i * 100000ul;
-        begin(256, (uint16_t)(2 + i % 3u), (uint16_t)(4 + i % 5u));
+        begin(small_sector(), (uint16_t)(2 + i % 3u), (uint16_t)(4 + i % 5u));
         nor.resettles = !hard;
         while (cut(random_steps, (unsigned long)(rand() % (rand() % 4 ? 12 : 200)), (unsigned)rand() % MODES)) {
             ++cuts;
@@ -512,17 +590,25 @@ static void random_run(unsigned first, unsigned count, int hard)
     }
 }
 
-/* test_nor_power small|hard|unmarked <shard> <shards> | create | large <sectors>
- *                | random|random_hard <first seed> <seeds> */
+/* test_nor_power [record <bytes>] small|hard|unmarked <shard> <shards> | create | large <sectors>
+ *                | abandon|abandon_hard <shard> <shards> | random|random_hard <first seed> <seeds> */
 int main(int argc, char **argv)
 {
     unsigned a = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0, b = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 1;
+    if (argc > 3 && !strcmp(argv[1], "record")) {
+        ring_record_bytes = (uint8_t)a;
+        argc -= 2; argv += 2;
+        a = argc > 2 ? (unsigned)strtoul(argv[2], NULL, 0) : 0;
+        b = argc > 3 ? (unsigned)strtoul(argv[3], NULL, 0) : 1;
+    }
     CHECK(argc > 1);
     atexit(report);
     if (!strcmp(argv[1], "small")) small(a, b, 0, 4, 17);
     else if (!strcmp(argv[1], "hard")) small(a, b, 1, 4, 17);
     else if (!strcmp(argv[1], "unmarked")) { marked = 0; small(a, b, 0, 4, 17); }
     else if (!strcmp(argv[1], "create")) creation();
+    else if (!strcmp(argv[1], "abandon")) abandon(a, b, 0);
+    else if (!strcmp(argv[1], "abandon_hard")) abandon(a, b, 1);
     else if (!strcmp(argv[1], "large")) large((uint16_t)a);
     else if (!strcmp(argv[1], "random")) random_run(a, b, 0);
     else if (!strcmp(argv[1], "random_hard")) random_run(a, b, 1);

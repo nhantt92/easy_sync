@@ -52,6 +52,7 @@ void nor_new(uint32_t sector_bytes, uint16_t sectors, uint16_t meta_first, uint1
     memset(&nor, 0, sizeof nor);
     nor.sector_bytes = sector_bytes;
     nor.sectors = sectors;
+    nor.slot_bytes = 64;
     nor.meta_first = meta_first;
     nor.meta_sectors = meta_sectors;
     nor.log_first = log_first;
@@ -115,19 +116,20 @@ uint64_t nor_acked(void)
 }
 static uint64_t slot_seq(uint32_t a, const uint8_t *ids)
 {
-    uint8_t b[72];
+    uint8_t b[16 + 256];
+    uint32_t n = nor.slot_bytes;
     /* Where nothing settles this one cannot be judged here; the tests keep a ledger. */
-    if (!nor.resettles && nor_unstable(a, 64)) return 0;
-    if (nor_get32(value + a + 60) != COMMIT) return 0;
+    if (!nor.resettles && nor_unstable(a, n)) return 0;
+    if (nor_get32(value + a + n - 4) != COMMIT) return 0;
     memcpy(b, ids, 16);
-    memcpy(b + 16, value + a, 56);
-    return nor_get32(value + a + 56) == easy_sync_crc32(b, 72) ? nor_get64(value + a) : 0;
+    memcpy(b + 16, value + a, n - 8);
+    return nor_get32(value + a + n - 8) == easy_sync_crc32(b, n + 8) ? nor_get64(value + a) : 0;
 }
 static uint64_t highest(uint32_t sector, const uint8_t *ids)
 {
     uint64_t max = 0, s;
     uint32_t a = sector * nor.sector_bytes, i;
-    for (i = 64; i < nor.sector_bytes; i += 64) if ((s = slot_seq(a + i, ids)) > max) max = s;
+    for (i = nor.slot_bytes; i < nor.sector_bytes; i += nor.slot_bytes) if ((s = slot_seq(a + i, ids)) > max) max = s;
     return max;
 }
 uint32_t nor_find(uint64_t device_id, uint64_t journal_id, uint64_t seq)
@@ -135,7 +137,7 @@ uint32_t nor_find(uint64_t device_id, uint64_t journal_id, uint64_t seq)
     uint8_t ids[16];
     uint32_t a, i;
     for (i = 0; i < 8; ++i) { ids[i] = (uint8_t)(device_id >> 8 * i); ids[8 + i] = (uint8_t)(journal_id >> 8 * i); }
-    for (a = nor.log_first * nor.sector_bytes; a < (uint32_t)(nor.log_first + nor.log_sectors) * nor.sector_bytes; a += 64)
+    for (a = nor.log_first * nor.sector_bytes; a < (uint32_t)(nor.log_first + nor.log_sectors) * nor.sector_bytes; a += nor.slot_bytes)
         if (a % nor.sector_bytes && slot_seq(a, ids) == seq) return a;
     return 0;
 }
@@ -170,6 +172,14 @@ static void may_go(uint32_t sector)
     RULE(max <= nor_acked());
     for (i = 1; i < n && highest(nor.log_first + (at + n - i) % n, ids) <= max; ++i) {}
     RULE(i < n);
+}
+
+/* Start of the header, record or meta record that addr is in. */
+static uint32_t block_of(uint32_t addr)
+{
+    uint32_t n = addr / nor.sector_bytes >= nor.log_first && addr / nor.sector_bytes < (uint32_t)nor.log_first + nor.log_sectors
+               ? nor.slot_bytes : 64u;
+    return addr - addr % n;
 }
 
 /* ---- operations ----------------------------------------------------------- */
@@ -267,8 +277,11 @@ static int op_program(void *ctx, uint32_t addr, const uint8_t *in, uint32_t byte
     RULE(addr / 256u == (addr + bytes - 1u) / 256u);
     /* The commit of an old block may be programmed again whatever is left of it. A new
      * block must not contain unstable bits. */
-    if (bytes > 4) new_block = all(value + addr, 0xFF, bytes) && !nor_unstable(addr, bytes) ? addr & ~63u : 1;
-    strict = bytes > 4 || (addr & ~63u) == new_block;
+    if (bytes > 4) {                               /* a header follows its ERASED mark */
+        uint32_t skip = addr % nor.sector_bytes ? 0 : 4;
+        new_block = all(value + addr + skip, 0xFF, bytes - skip) && !nor_unstable(addr, bytes) ? block_of(addr) : 1;
+    }
+    strict = bytes > 4 || block_of(addr) == new_block;
     /* Where nothing settles, a slot that was killed can look blank for ever. */
     for (i = 0; i < bytes; ++i) RULE(!(in[i] & (uint8_t)((~value[addr + i] & ~loose[addr + i]) | (nor.resettles && strict ? loose[addr + i] : 0))));
     if (addr % nor.sector_bytes == 0 && bytes == 64 && all(in, 0, 64)) may_go(addr / nor.sector_bytes);
@@ -297,6 +310,9 @@ static int op_erase(void *ctx, uint32_t addr)
     RULE(!nor.read_only);
     RULE(addr % nor.sector_bytes == 0 && granted(addr, nor.sector_bytes));
     if (nor_get32(value + addr + 60) & COMMIT) may_go(addr / nor.sector_bytes);
+    /* Never the meta sector with the newest record, whoever wrote that. */
+    if (addr / nor.sector_bytes < (uint32_t)nor.meta_first + nor.meta_sectors && addr / nor.sector_bytes >= nor.meta_first &&
+        nor_meta(&i) && !nor_unstable(i, 64)) RULE(i / nor.sector_bytes != addr / nor.sector_bytes);
     note(NOR_ERASE, addr, nor.sector_bytes, cut);
     ++nor.erases;
     ++erased[addr / nor.sector_bytes];

@@ -10,22 +10,26 @@
 #define COMMIT 0xA5C35A3Cu
 #define NOT(x) (EASY_SYNC_NOR_OPEN_##x)
 
-static uint8_t rec[48], got[48];
+static uint8_t rec[202], got[202];
 static uint8_t *image;
+static void busy_until(uint64_t to);
+static unsigned export_all(uint64_t device, uint64_t journal, uint64_t *seen);
 
 static void make(uint8_t *p, uint64_t id)
 {
     unsigned i;
-    for (i = 0; i < 48; ++i) p[i] = (uint8_t)(id >> i % 8u * 8u) ^ (uint8_t)(i * 7u);
+    for (i = 0; i < ring_record_bytes; ++i) p[i] = (uint8_t)(id >> i % 8u * 8u) ^ (uint8_t)(i * 7u);
 }
 static int append(uint64_t id)
 {
     unsigned long before = nor.erases;
     uint64_t seq = 0;
-    int e;
+    int e, expected;
     make(rec, id);
+    expected = ring_info().append_ok;
     e = store.append(&ring, rec, &seq);
     CHECK(nor.erases - before <= 1);
+    if (!nor.fault && expected) CHECK(e == OK);
     if (!e) CHECK(seq == ring_status().newest_seq);
     return e;
 }
@@ -40,7 +44,7 @@ static int maintain(void)
 static int holds(uint64_t seq, uint64_t id)
 {
     make(rec, id);
-    return store.read(&ring, seq, got) == OK && !memcmp(got, rec, 48);
+    return store.read(&ring, seq, got) == OK && !memcmp(got, rec, ring_record_bytes);
 }
 static void fill(uint64_t from, uint64_t to) { for (; from <= to; ++from) CHECK(append(from) == OK); }
 static uint32_t find(uint64_t seq) { return nor_find(NOR_DEVICE, NOR_JOURNAL, seq); }
@@ -61,11 +65,12 @@ static void test_init(void)
     easy_sync_nor_ring_config_t c;
     easy_sync_nor_flash_t f = nor_flash;
     ring_new(256, 4, 4);
-    CHECK(sizeof(easy_sync_nor_ring_t) <= 512);
+    CHECK(sizeof(easy_sync_nor_ring_t) <= 640);
 #define BAD_CFG(change) do { c = ring_cfg; change; CHECK(easy_sync_nor_ring_init(&r, &c)); \
         CHECK(easy_sync_nor_ring_open(&r, NULL, 0) == NOT(NEVER)); } while (0)
-    BAD_CFG(c.record_bytes = 47);
-    BAD_CFG(c.record_bytes = 49);
+    BAD_CFG(c.record_bytes = 203; c.sector_bytes = 4096);
+    BAD_CFG(c.record_bytes = 255; c.sector_bytes = 4096);
+    BAD_CFG(c.record_bytes = 49);                  /* 4 slots of 128 do not fit into 256 */
     BAD_CFG(c.record_bytes = 0);
     BAD_CFG(c.device_id = 0);
     BAD_CFG(c.flash = NULL);
@@ -437,7 +442,7 @@ static void test_ack_faults(void)
 static void go_round(uint32_t sector_bytes, uint16_t sectors, unsigned laps, unsigned ack_every)
 {
     uint64_t seq, total, next;
-    uint32_t per = sector_bytes / 64u - 1u, i, low = UINT32_MAX, high = 0;
+    uint32_t per = sector_bytes / (ring_record_bytes <= 48 ? 64u : ring_record_bytes <= 112 ? 128u : 256u) - 1u, i, low = UINT32_MAX, high = 0;
     easy_sync_nor_ring_stats_t s;
     ring_new(sector_bytes, 4, sectors);
     ring_create(NOR_JOURNAL, 0);
@@ -588,6 +593,414 @@ static void test_single_rules(void)
     CHECK(ring_open(5) == NOT(OK) && ring_status().newest_seq == 5 && ring_info().last_state == EASY_SYNC_NOR_LAST_OK);
     for (i = 1; i <= 5; ++i) CHECK(holds(i, i));
     CHECK(append(6) == OK && holds(6, 6));
+}
+/* The ERASED mark says nothing about a sector that holds data. */
+static void test_erased_mark(void)
+{
+    unsigned p, s;
+    unsigned long erases;
+    uint64_t seq;
+    small();
+    /* It is written once more together with the header. */
+    fill(1, 3);
+    CHECK(maintain() == OK && maintain() == OK);
+    CHECK(nor_get32(nor_raw(log_sector(1))) == 0x45524153u);
+    nor_loosen(log_sector(1), 4);
+    nor.policy = NOR_FLIPS_LATER;                  /* it still reads right */
+    nor.flip_after = 1000;
+    erases = nor.erases;
+    fill(4, 5);
+    CHECK(nor.erases == erases && nor_find(NOR_DEVICE, NOR_JOURNAL, 4) == log_sector(1) + 64);
+    CHECK(!nor_unstable(log_sector(1), 64));
+    for (p = 0; p <= NOR_POLICIES; ++p)
+        for (s = 0; s < 4; ++s) {
+            small();
+            fill(1, 11);
+            CHECK(ack(5) == OK);
+            if (p == NOR_POLICIES) memset(nor_raw(log_sector(s)), 0, 4);
+            else {
+                nor.policy = (nor_policy_t)p;
+                nor.flip_after = 20;
+                nor_make_unstable(log_sector(s), 4);
+            }
+            ring_init();
+            CHECK(ring_open(11) == NOT(OK) && ring_status().newest_seq == 11 && ring_status().oldest_seq == 1);
+            CHECK(!ring_status().flags || ring_status().flags == EASY_SYNC_FLAG_NEARLY_FULL || ring_status().flags == (EASY_SYNC_FLAG_NEARLY_FULL | EASY_SYNC_FLAG_FULL));
+            for (seq = 1; seq <= 11; ++seq) CHECK(holds(seq, seq));
+            for (seq = 12; seq <= 60; ++seq) {     /* and the sector is used again */
+                CHECK(append(seq) == OK && holds(seq, seq) && holds(seq - 1, seq - 1) && ack(seq - 1) == OK);
+                if (seq % 5 == 0) CHECK(maintain() == OK);
+            }
+        }
+}
+/* A header behind the tail that was cut must be gone for good before the tail is used
+ * on: it carries the number of the next record. Here: one record in sector 0, and
+ * sector 1 was being opened for record 2. */
+static void cut_header(void)
+{
+    small();
+    fill(1, 1);
+    memcpy(nor_raw(log_sector(1)), nor_raw(log_sector(0)), 64);
+    put(log_sector(1) + 24, 2, 8);
+    reseal(log_sector(1), 1);
+}
+static void test_cut_header(void)
+{
+    unsigned kind, before, k;
+    uint64_t seq;
+    for (kind = 0; kind < 3; ++kind) {
+        cut_header();
+        if (kind == 0) memset(nor_raw(log_sector(1) + 60), 0xFF, 4);       /* no commit yet */
+        else nor_make_unstable(log_sector(1), 64);
+        nor.policy = NOR_RANDOM;
+        nor.resettles = kind != 2;                 /* 2: zeros do not hold */
+        ring_init();
+        CHECK(ring_open(1) == NOT(OK) && ring_status().newest_seq == 1 && ring.tail == 0);
+        before = nor_sector_erases((uint16_t)(nor.log_first + 1));
+        if (kind != 2) {
+            for (k = 0; k < 64; ++k) CHECK(*nor_raw(log_sector(1) + k) == 0);
+            CHECK(!nor_unstable(log_sector(1), 64));
+        }
+        CHECK(append(2) == OK && holds(2, 2) && find(2) == log_sector(0) + 192);
+        CHECK(nor_sector_erases((uint16_t)(nor.log_first + 1)) == before + (kind == 2));
+        CHECK(!nor_unstable(log_sector(1), 64));
+        for (seq = 3; seq <= 8; ++seq) CHECK(append(seq) == OK);
+        ring_init();
+        CHECK(ring_open(8) == NOT(OK));
+        for (seq = 1; seq <= 8; ++seq) CHECK(holds(seq, seq));
+    }
+    /* The commit starts to read right after k readings, whenever that is. */
+    for (k = 0; k <= 60; ++k) {
+        cut_header();
+        nor_loosen(log_sector(1) + 60, 4);
+        memset(nor_raw(log_sector(1) + 60), 0xFF, 4);
+        nor.policy = NOR_FLIPS_LATER;
+        nor.flip_after = k;
+        ring_init();
+        CHECK(ring_open(1) == NOT(OK) && ring_status().newest_seq == 1 && append(2) == OK);
+        nor.flip_after = 0;                        /* now it always does */
+        ring_init();
+        CHECK(ring_open(2) == NOT(OK) && ring_status().newest_seq == 2 && holds(1, 1) && holds(2, 2));
+    }
+}
+/* What becomes of a slot in the tail whose record is good and whose commit is not.
+ * The table in design_s4.md, section 3.6. */
+static void test_commit_table(void)
+{
+    enum { DROP, SAVE, KEEP };                     /* number used again; record good again; number kept */
+    static const struct { uint32_t commit; int never, may_be, published; } row[] = {
+        {0xFFFFFFFFu, DROP, SAVE, SAVE},           /* not begun */
+        {COMMIT | 0x00000F0Fu, DROP, SAVE, SAVE},  /* cut */
+        {COMMIT & ~0x04u, DROP, KEEP, KEEP},       /* a bit has failed */
+        {COMMIT & 0xFFFF0000u, DROP, DROP, KEEP},  /* removal cut */
+        {COMMIT & ~0x0Cu, DROP, DROP, KEEP},
+        {0, DROP, DROP, KEEP}};                    /* removed */
+    static const struct { int marked; uint64_t mark, acked; int column; } col[] = {
+        {1, 4, 0, 0}, {1, 4, 4, 0}, {1, 0, 0, 0},
+        {0, 0, 0, 1}, {0, 0, 4, 1},
+        {1, 5, 0, 2}, {1, 5, 5, 2}, {1, 4, 5, 2}, {0, 0, 5, 2}};
+    unsigned i, k, again;
+    uint32_t a;
+    int want;
+    for (i = 0; i < sizeof row / sizeof *row; ++i)
+        for (k = 0; k < sizeof col / sizeof *col; ++k) {
+            want = col[k].column == 0 ? row[i].never : col[k].column == 1 ? row[i].may_be : row[i].published;
+            small();
+            fill(1, 5);
+            if (col[k].acked) CHECK(ack(col[k].acked) == OK);
+            a = find(5);
+            put(a + 60, row[i].commit, 4);
+            for (again = 0; again < 3; ++again) {  /* every later opening agrees */
+                ring_init();
+                CHECK((col[k].marked ? ring_open(col[k].mark) : ring_open_unmarked()) == NOT(OK));
+                CHECK(ring_status().newest_seq == (want == DROP ? 4 : 5));
+                if (want == SAVE) CHECK(holds(5, 5) && ring_info().last_state == EASY_SYNC_NOR_LAST_OK);
+                if (want == KEEP) CHECK(store.read(&ring, 5, got) == EASY_SYNC_STORE_BAD && ring_info().last_state != EASY_SYNC_NOR_LAST_OK);
+                if (want == KEEP && row[i].commit) CHECK(nor_get32(nor_raw(a + 60)) & COMMIT);       /* not killed */
+                if (want == DROP) CHECK(!(nor_get32(nor_raw(a + 60)) & COMMIT));
+            }
+            CHECK(append(66) == OK && ring_status().newest_seq == (want == DROP ? 5 : 6));
+            CHECK(holds(ring_status().newest_seq, 66) && holds(4, 4));
+        }
+}
+/* A record that cannot be read: the flag and its reason show, append goes on. */
+static uint32_t dumb_at;
+static nor_fault_t dumb(nor_op_t op, uint32_t addr) { return op == NOR_READ && addr - addr % 64u == dumb_at ? NOR_ERROR : NOR_FINE; }
+static void test_fault_reasons(void)
+{
+    uint64_t seq;
+    unsigned i, kind;
+    for (kind = 0; kind < 2; ++kind) {
+        ring_new(256, 4, 8);
+        ring_create(NOR_JOURNAL, 0);
+        fill(1, 8);
+        CHECK(ring_info().faults == 0 && ring_info().append_ok);
+        if (kind) nor_make_unstable(find(2), 64);
+        else { dumb_at = find(2); nor.fault = dumb; }
+        CHECK(store.read(&ring, 2, got) == IO);
+        CHECK(ring_status().flags == EASY_SYNC_FLAG_STORAGE_ERROR && ring_info().faults == EASY_SYNC_NOR_FAULT_READ && ring_info().append_ok);
+        for (seq = 9; seq <= 24; ++seq) {
+            CHECK(ring_info().append_ok && append(seq) == OK && holds(seq, seq));
+            if (seq < 24) (void)store.read(&ring, 2, got);
+            if (!kind) CHECK(ring_info().faults == EASY_SYNC_NOR_FAULT_READ && (ring_status().flags & EASY_SYNC_FLAG_STORAGE_ERROR));
+        }
+        CHECK(append(25) == EASY_SYNC_STORE_FULL && !ring_info().append_ok);
+        CHECK(ack(23) == OK && ring_info().append_ok);
+        busy_until(100);                           /* goes past it, or gives the sector up */
+        CHECK(ring_info().append_ok && !ring_status().flags);
+    }
+    /* The other reasons. */
+    small();
+    fill(1, 4);
+    no_commit_from = log_sector(0);
+    no_commit_to = log_sector(4);
+    nor.fault = no_commit;
+    CHECK(append(5) == EASY_SYNC_STORE_UNSURE && ring_info().faults == EASY_SYNC_NOR_FAULT_UNSURE && !ring_info().append_ok);
+    small();
+    fill(1, 4);
+    fail(NOR_PROGRAM, 1, 4, NOR_ERROR, -1);
+    CHECK(ack(2) == IO && ring_info().faults == EASY_SYNC_NOR_FAULT_ACK && ring_info().append_ok && append(5) == OK);
+    small();
+    for (i = 0; i < 10; ++i) ring.bad[i] = (uint16_t)(100 + i);
+    CHECK(ring_info().faults == EASY_SYNC_NOR_FAULT_LIST && ring_info().append_ok);
+    small();
+    ring.bad[0] = 1; ring.bad[1] = 2; ring.bad[2] = 3;
+    CHECK(ring_info().faults == EASY_SYNC_NOR_FAULT_META && ring_info().append_ok);
+    ring_new(256, 4, 24);                          /* nothing can be erased: good until the space is used */
+    ring_create(NOR_JOURNAL, 0);
+    busy_until(100);
+    fail(NOR_ERASE, 0, nor.sectors, NOR_ERROR, -1);
+    for (i = 0; i < 60; ++i) {
+        int ok = ring_info().append_ok, e = append(ring_status().newest_seq + 1);
+        if (i > 40) CHECK(!ok && e == IO && (ring_info().faults & EASY_SYNC_NOR_FAULT_CHIP));
+    }
+    nor.fault = NULL;
+    for (i = 0; i < 10 && !ring_info().append_ok; ++i) (void)maintain();
+    CHECK(ring_info().append_ok);
+    ring_init();
+    CHECK(!ring_info().append_ok && !ring_info().faults);
+}
+/* Restarting for ever wears nothing in the log, and meta only a little. */
+static void test_restarts(void)
+{
+    unsigned long log, all_erases;
+    unsigned i, s, meta;
+    ring_new(4096, 4, 6);
+    ring_create(NOR_JOURNAL, 0);
+    fill(1, 150);
+    CHECK(ack(140) == OK);
+    for (i = 0; i < 4; ++i) CHECK(maintain() == OK);
+    for (s = 0, log = 0; s < 6; ++s) log += nor_sector_erases((uint16_t)(nor.log_first + s));
+    all_erases = nor.erases;
+    for (i = 0; i < 1000; ++i) { ring_init(); CHECK(ring_open(150) == NOT(OK) && ring_status().newest_seq == 150); }
+    meta = (unsigned)(nor.erases - all_erases);
+    for (s = 0; s < 6; ++s) log -= nor_sector_erases((uint16_t)(nor.log_first + s));
+    CHECK(log == 0 && meta <= 1000 / 31 + 1);     /* two of 63 places each time: one is not trusted, one is written */
+    printf("  1000 restarts: 0 log erases, %u meta erases\n", meta);
+    CHECK(append(151) == OK && holds(151, 151) && holds(150, 150));
+    /* append still helps itself, without maintain. */
+    small();
+    for (i = 1; i <= 100; ++i) {
+        CHECK(append(i) == OK && ack(i) == OK);
+        meta = ring_stats().append_erases;
+        if (i % 10 == 0) { CHECK(i < 20 || meta > 0); ring_init(); CHECK(ring_open(i) == NOT(OK)); }
+    }
+}
+/* Every size of record, down to the byte. */
+static void test_sizes(void)
+{
+    static const struct { uint8_t record; uint32_t slot; } size[] = {{1, 64}, {48, 64}, {49, 128}, {112, 128}, {113, 256}, {202, 256}};
+    uint8_t b[16 + 256];
+    unsigned i, k, n;
+    uint32_t a;
+    uint64_t seq, seen, next;
+    for (i = 0; i < sizeof size / sizeof *size; ++i) {
+        n = size[i].slot;
+        ring_record_bytes = size[i].record;
+        ring_new(n * 4u, 4, 5);
+        CHECK(nor.slot_bytes == n);
+        ring_create(NOR_JOURNAL, 0);
+        fill(1, 3);
+        /* seq, record, zeros, CRC, commit; the header takes the first slot. */
+        a = log_sector(0) + n;
+        make(rec, 1);
+        CHECK(nor_get64(nor_raw(a)) == 1 && !memcmp(nor_raw(a + 8), rec, ring_record_bytes));
+        for (k = 8u + ring_record_bytes; k < n - 8; ++k) CHECK(*nor_raw(a + k) == 0);
+        put(log_sector(4) + n, NOR_DEVICE, 8);     /* scratch */
+        for (k = 0; k < 8; ++k) { b[k] = (uint8_t)((uint64_t)NOR_DEVICE >> 8 * k); b[8 + k] = (uint8_t)((uint64_t)NOR_JOURNAL >> 8 * k); }
+        memset(nor_raw(log_sector(4) + n), 0xFF, 8);
+        memcpy(b + 16, nor_raw(a), n - 8);
+        CHECK(nor_get32(nor_raw(a + n - 8)) == easy_sync_crc32(b, n + 8) && nor_get32(nor_raw(a + n - 4)) == COMMIT);
+        CHECK(nor_raw(log_sector(0))[6] == size[i].record && nor_get32(nor_raw(log_sector(0) + 60)) == COMMIT);
+        CHECK(nor_get32(nor_raw(log_sector(0) + 56)) == easy_sync_crc32(nor_raw(log_sector(0) + 4), 52));
+        for (k = 64; k < n; ++k) CHECK(*nor_raw(log_sector(0) + k) == 0xFF);
+        CHECK(nor_meta(&a) && nor_raw(a)[6] == size[i].record && a % 64 == 0);
+        /* Full, opened again, damaged, a dead slot, read from outside. */
+        CHECK(ring_status().record_bytes == size[i].record && ring_status().free_records == 12);
+        fill(4, 15);
+        CHECK(append(16) == EASY_SYNC_STORE_FULL);
+        CHECK(export_all(NOR_DEVICE, NOR_JOURNAL, &seen) == 15 && seen == 0xFFFE);
+        keep();
+        nor_raw(log_sector(1))[9] ^= 1u;           /* no header */
+        nor_raw(find(8))[7 + ring_record_bytes] ^= 0x80u;      /* the last byte of a record */
+        ring_init();
+        CHECK(ring_open(15) == NOT(OK) && store.read(&ring, 8, got) == EASY_SYNC_STORE_BAD && ring_status().flags != 0);
+        CHECK(store.next_readable(&ring, 8, &next) == OK && next == 9);
+        for (seq = 1; seq <= 15; ++seq) if (seq != 8) CHECK(holds(seq, seq));
+        CHECK(export_all(NOR_DEVICE, NOR_JOURNAL, &seen) == 14 && seen == 0xFEFE);
+        back();
+        CHECK(ring_open(15) == NOT(OK) && ack(8) == OK);
+        fail(NOR_PROGRAM, nor.log_first, nor.log_sectors, NOR_SILENT, 1);
+        (void)append(999);
+        nor.fault = NULL;
+        while (ring_status().newest_seq < 18) CHECK(append(ring_status().newest_seq + 1) == OK || ack(ring_status().newest_seq) == OK);
+        CHECK(holds(18, 18) && holds(17, 17));
+        /* The last record cut before its commit. */
+        a = find(18);
+        memset(nor_raw(a + n - 4), 0xFF, 4);
+        ring_init();
+        CHECK(ring_open(18) == NOT(OK) && holds(18, 18));
+        memset(nor_raw(a + n - 4), 0xFF, 4);
+        ring_init();
+        CHECK(ring_open(17) == NOT(OK) && ring_status().newest_seq == 17 && ring_info().discarded_seq == 18);
+        CHECK(append(77) == OK && holds(18, 77));
+        /* Another size of the same slot is another geometry. */
+        ring_cfg.record_bytes = (uint8_t)(size[i].record == 1 ? 2 : size[i].record - 1);
+        if (size[i].record != 49 && size[i].record != 113) { refused(NOT(GEOMETRY), 18); CHECK(ring_info().journal_id == NOR_JOURNAL); }
+        go_round(n * 4u, 4, 6, 2);
+        go_round(4096, 6, 3, 10);
+    }
+    ring_record_bytes = 48;
+}
+/* What may be destroyed, and with which permission. */
+static int begin_create(uint64_t id, uint64_t floor, uint64_t destroy)
+{
+    unsigned long programs = nor.programs, erases = nor.erases;
+    int e = easy_sync_nor_ring_create_begin(&ring, id, floor, destroy);
+    CHECK(nor.programs == programs && nor.erases == erases && (e == OK || e == EASY_SYNC_STORE_CLOSED));
+    return e == OK;
+}
+#define ANY EASY_SYNC_NOR_DESTROY_UNKNOWN
+static void needs(easy_sync_nor_open_t why, uint64_t permission)
+{
+    ring_init();
+    CHECK(!begin_create(7, 0, permission));        /* not opened */
+    CHECK(ring_open_unmarked() == why && ring_info().journal_id == (permission == ANY ? 0 : permission));
+    CHECK(!begin_create(7, 0, 0) && !begin_create(7, 0, 99) && !begin_create(7, 0, permission == ANY ? NOR_JOURNAL : ANY));
+    CHECK(ring_info().result == why);
+    if (permission != ANY) CHECK(!begin_create(permission, 0, permission));        /* not the same id again */
+    CHECK(begin_create(7, 0, permission));
+}
+static void test_create_guard(void)
+{
+    uint32_t a, b;
+    unsigned i;
+    int e;
+    /* Records without ACK. */
+    small();
+    fill(1, 5);
+    CHECK(ack(4) == OK && !begin_create(7, 0, 0) && !begin_create(7, 0, 99) && !begin_create(7, 0, ANY));
+    CHECK(holds(5, 5) && append(6) == OK);         /* refused: the journal goes on */
+    CHECK(!begin_create(NOR_JOURNAL, 6, NOR_JOURNAL) && !begin_create(ANY, 0, NOR_JOURNAL));
+    CHECK(begin_create(7, 0, NOR_JOURNAL));
+    /* All of them ACKed, or none yet. */
+    small();
+    CHECK(begin_create(7, 0, 0));
+    small();
+    fill(1, 5);
+    CHECK(ack(5) == OK && !begin_create(NOR_JOURNAL, 0, 0) && begin_create(7, 0, 0));
+    /* UNSURE: open again first. */
+    small();
+    CHECK(append(1) == OK && ack(1) == OK);
+    no_commit_from = log_sector(0);
+    no_commit_to = log_sector(4);
+    nor.fault = no_commit;
+    CHECK(append(2) == EASY_SYNC_STORE_UNSURE && !begin_create(7, 0, 0) && !begin_create(7, 0, NOR_JOURNAL));
+    nor.fault = NULL;
+    /* Everything that is not ours or not understood. */
+    small();
+    fill(1, 5);
+    CHECK(ack(5) == OK);
+    keep();
+    ring_cfg.device_id ^= 1u;
+    needs(NOT(FOREIGN), NOR_JOURNAL);
+    memset(nor_raw(256), 0xFF, 4 * 256);           /* its id from a header */
+    needs(NOT(FOREIGN), NOR_JOURNAL);
+    ring_cfg.device_id ^= 1u;
+    back();
+    ring_cfg.log_sectors = 5; nor.log_sectors = 5;
+    needs(NOT(GEOMETRY), NOR_JOURNAL);
+    ring_cfg.log_sectors = 4; nor.log_sectors = 4;
+    back();
+    put(log_sector(1) + 16, 5, 8); reseal(log_sector(1), 1);
+    needs(NOT(MIXED), NOR_JOURNAL);
+    back();
+    for (a = 256; a < 5 * 256; a += 64) if (nor_get32(nor_raw(a + 60)) == COMMIT) { put(a + 4, 2, 1); reseal(a, 0); }
+    needs(NOT(VERSION), ANY);
+    memset(nor_raw(256), 0x37, 8 * 256);
+    memset(nor_raw(log_sector(0)), 0x37, 4 * 256);
+    needs(NOT(UNKNOWN), ANY);
+    /* RETRY: never. */
+    back();
+    fail(NOR_READ, 0, nor.sectors, NOR_ERROR, -1);
+    CHECK(ring_open(5) == NOT(RETRY));
+    nor.fault = NULL;
+    CHECK(!begin_create(7, 0, NOR_JOURNAL) && !begin_create(7, 0, ANY) && !begin_create(7, 0, 0));
+    /* An interrupted creation goes on without; another one instead of it does not. */
+    back();
+    CHECK(ring_open(5) == NOT(OK) && begin_create(7, 30, 0));
+    nor.may_destroy = 1;
+    CHECK(easy_sync_nor_ring_create_step(&ring) == EASY_SYNC_STORE_NOT_READY);
+    ring_init();
+    CHECK(ring_open_unmarked() == NOT(CREATING) && !begin_create(8, 0, 0) && !begin_create(7, 31, 0) && begin_create(7, 30, 0));
+    CHECK(!begin_create(8, 0, 0) && begin_create(8, 0, 7));
+    /* A stranger's newest record is in force until the intention is there, and has the
+     * higher number, wherever it lies. */
+    for (i = 1; i <= 12; ++i) {
+        small();
+        fill(1, 5);
+        for (a = 0; a < i; ++a) CHECK(ack(1 + a % 5u) == OK || a >= 5);
+        for (; ring.generation < 2u + i;) { ring.meta_dirty = 1; CHECK(ack(1) == OK); }
+        ring_cfg.device_id ^= 1u;
+        ring_init();
+        CHECK(nor_meta(&a) && ring_open_unmarked() == NOT(FOREIGN) && begin_create(7, 0, NOR_JOURNAL));
+        nor.may_destroy = 1;
+        do {
+            e = easy_sync_nor_ring_create_step(&ring);
+            CHECK(nor_meta(&b));
+        } while (a == b && e == EASY_SYNC_STORE_NOT_READY);
+        CHECK(e == EASY_SYNC_STORE_NOT_READY && nor_raw(b)[7] == 1 && nor_get64(nor_raw(b + 16)) == 7);
+        CHECK(a / 256 != b / 256 && nor_get32(nor_raw(b)) > nor_get32(nor_raw(a)));   /* both are there */
+        while (e == EASY_SYNC_STORE_NOT_READY) e = easy_sync_nor_ring_create_step(&ring);
+        CHECK(e == OK && ring_status().journal_id == 7);
+        ring_cfg.device_id ^= 1u;
+    }
+    /* Going on with an interrupted creation says so again before anything else goes: the
+     * first intention may only happen to read right. */
+    small();
+    CHECK(begin_create(7, 30, 0));
+    nor.may_destroy = 1;
+    CHECK(easy_sync_nor_ring_create_step(&ring) == EASY_SYNC_STORE_NOT_READY && nor_meta(&a) && nor_raw(a)[7] == 1);
+    ring_init();
+    CHECK(ring_open_unmarked() == NOT(CREATING) && begin_create(7, 30, 0));
+    CHECK(easy_sync_nor_ring_create_step(&ring) == EASY_SYNC_STORE_NOT_READY && nor_meta(&b));
+    CHECK(nor_raw(b)[7] == 1 && nor_get64(nor_raw(b + 16)) == 7 && nor_get32(nor_raw(b)) > nor_get32(nor_raw(a)));
+    /* No other meta sector can be erased: the creation fails, the stranger's journal stays. */
+    small();
+    fill(1, 5);
+    CHECK(ack(3) == OK);
+    while (ring.generation < 15) { ring.meta_dirty = 1; CHECK(ack(3) == OK); }     /* none is blank */
+    CHECK(nor_meta(&a));
+    ring_cfg.device_id ^= 1u;
+    ring_init();
+    CHECK(ring_open_unmarked() == NOT(FOREIGN) && begin_create(7, 0, NOR_JOURNAL));
+    fail(NOR_ERASE, nor.meta_first, nor.meta_sectors, NOR_ERROR, -1);
+    for (i = 0; i < 40; ++i) CHECK(easy_sync_nor_ring_create_step(&ring) == IO);
+    nor.fault = NULL;
+    ring_cfg.device_id ^= 1u;
+    ring_init();
+    CHECK(nor_meta(&b) && a == b && ring_open(5) == NOT(OK) && ring_status().acked_seq == 3);
+    for (i = 1; i <= 5; ++i) CHECK(holds(i, i));
 }
 static void test_dead_slots(void)
 {
@@ -949,7 +1362,7 @@ static void test_create(void)
     uint32_t a;
     small();
     fill(1, 11);
-    CHECK(easy_sync_nor_ring_create_begin(&ring, 0, 0) == EASY_SYNC_STORE_CLOSED);
+    CHECK(easy_sync_nor_ring_create_begin(&ring, 0, 0, NOR_JOURNAL) == EASY_SYNC_STORE_CLOSED);
     ring_create(5, 0);
     CHECK(ring_status().journal_id == 5 && ring_status().newest_seq == 0 && ring_status().free_records == 12);
     CHECK(!find(1) && append(1) == OK && nor_find(NOR_DEVICE, 5, 1));
@@ -959,9 +1372,10 @@ static void test_create(void)
     small();
     fill(1, 11);
     ring_init();
+    CHECK(ring_open(11) == NOT(OK));
     nor.may_destroy = 1;
     CHECK(easy_sync_nor_ring_create_step(&ring) == EASY_SYNC_STORE_CLOSED);
-    CHECK(easy_sync_nor_ring_create_begin(&ring, 7, 30) == OK);
+    CHECK(easy_sync_nor_ring_create_begin(&ring, 7, 30, NOR_JOURNAL) == OK);
     CHECK(easy_sync_nor_ring_create_step(&ring) == EASY_SYNC_STORE_NOT_READY);
     refused(NOT(CREATING), 11);
     CHECK(ring_info().journal_id == 7 && ring_info().floor == 30 && find(11));
@@ -989,7 +1403,7 @@ static void test_create(void)
     fill(1, 23);
     fail(NOR_ERASE, (uint32_t)nor.log_first + 3u, 1, NOR_SILENT, -1);
     nor.may_destroy = 1;
-    CHECK(easy_sync_nor_ring_create_begin(&ring, 8, 0) == OK);
+    CHECK(easy_sync_nor_ring_create_begin(&ring, 8, 0, NOR_JOURNAL) == OK);
     {
         int e, errors = 0;
         while ((e = easy_sync_nor_ring_create_step(&ring)) != OK) CHECK(e == EASY_SYNC_STORE_NOT_READY || ++errors < 5);
@@ -1023,7 +1437,7 @@ static unsigned export_all(uint64_t device, uint64_t journal, uint64_t *seen)
         if (c == IO) continue;
         CHECK(c == OK && r.device_id == device && r.journal_id == journal && r.seq < 64);
         make(rec, r.seq);
-        CHECK(!memcmp(r.record, rec, 48) && r.sector >= nor.log_first);
+        CHECK(!memcmp(r.record, rec, ring_record_bytes) && r.record_bytes == ring_record_bytes && r.sector >= nor.log_first);
         CHECK(!(*seen >> r.seq & 1u));
         *seen |= (uint64_t)1 << r.seq;
         ++n;
@@ -1084,7 +1498,8 @@ int main(int argc, char **argv)
     RUN(test_ack); RUN(test_ack_faults); RUN(test_single_rules);
     RUN(test_wrap); RUN(test_full); RUN(test_dead_slots); RUN(test_damage);
     RUN(test_bad_sector); RUN(test_brown_out); RUN(test_chip_fault); RUN(test_failed_word); RUN(test_read_errors);
-    RUN(test_create); RUN(test_export);
+    RUN(test_create); RUN(test_create_guard); RUN(test_export);
+    RUN(test_erased_mark); RUN(test_cut_header); RUN(test_commit_table); RUN(test_fault_reasons); RUN(test_restarts); RUN(test_sizes);
     puts("nor ring: ok");
     return 0;
 }

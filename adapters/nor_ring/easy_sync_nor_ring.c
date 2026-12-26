@@ -5,7 +5,7 @@
 
 typedef easy_sync_nor_ring_t ring_t;
 
-#define BLOCK     EASY_SYNC_NOR_BLOCK_BYTES
+#define BLOCK     EASY_SYNC_NOR_BLOCK_BYTES        /* header and meta record; the smallest slot */
 #define COMMIT    0xA5C35A3Cu
 #define ERASED    0x45524153u
 #define NO_SECTOR 0xFFFFu
@@ -41,35 +41,49 @@ static int all(const uint8_t *p, uint8_t v, uint32_t n)
     while (n && *p == v) { ++p; --n; }
     return !n;
 }
-/* `ids` lie in the 16 bytes before a record and are part of its CRC. */
-static int body_ok(const uint8_t *b, int kind)
+/* A block of n bytes ends with its CRC and its commit. The device and the journal id
+ * lie in the 16 bytes before a record and are part of its CRC. */
+static uint32_t crc_of(const uint8_t *b, int kind, uint32_t n)
 {
-    uint32_t crc = kind == RECORD ? easy_sync_crc32(b - 16, 16 + 56)
-                 : kind == HEADER ? easy_sync_crc32(b + 4, 52) : easy_sync_crc32(b, 56);
-    return get32(b + 56) == crc;
+    return kind == RECORD ? easy_sync_crc32(b - 16, 16u + n - 8u)
+         : kind == HEADER ? easy_sync_crc32(b + 4, n - 12u) : easy_sync_crc32(b, n - 8u);
 }
-static void seal(uint8_t *b, int kind)
+static int body_ok(const uint8_t *b, int kind, uint32_t n) { return get32(b + n - 8u) == crc_of(b, kind, n); }
+static int committed(const uint8_t *b, uint32_t n) { return get32(b + n - 4u) == COMMIT; }
+static void seal(uint8_t *b, int kind, uint32_t n)
 {
-    put(b + 56, kind == RECORD ? easy_sync_crc32(b - 16, 16 + 56)
-              : kind == HEADER ? easy_sync_crc32(b + 4, 52) : easy_sync_crc32(b, 56), 4);
-    put(b + 60, COMMIT, 4);
+    put(b + n - 8u, crc_of(b, kind, n), 4);
+    put(b + n - 4u, COMMIT, 4);
+}
+/* The smallest power of two that holds seq, record, CRC and commit. */
+static uint32_t slot_bytes(uint32_t record_bytes)
+{
+    uint32_t n = BLOCK;
+    while (n < record_bytes + 16u) n *= 2u;
+    return n;
 }
 
 /* Only killing a slot clears bits that a commit leaves at 1. With all of them at 0
  * the slot can never become valid, whatever the other bits do. */
-static int is_dead(const uint8_t *b) { return !(get32(b + 60) & COMMIT); }
+static int is_dead(const uint8_t *b, uint32_t n) { return !(get32(b + n - 4u) & COMMIT); }
 
 /* ---- flash ------------------------------------------------------------------ */
 static uint8_t *block(ring_t *r) { return r->block + 16; }
-static uint32_t slots(const ring_t *r) { return r->cfg.sector_bytes / BLOCK; }
+static uint32_t size(const ring_t *r, int kind) { return kind == RECORD ? r->slot : BLOCK; }
+static uint32_t slots(const ring_t *r) { return r->cfg.sector_bytes / r->slot; }       /* log, with the header */
+static uint32_t marks(const ring_t *r) { return r->cfg.sector_bytes / BLOCK; }         /* meta */
 static uint32_t base(const ring_t *r, uint32_t sector) { return sector * r->cfg.sector_bytes; }
 static uint32_t slot_addr(const ring_t *r, uint32_t index, uint32_t slot)
 {
-    return base(r, r->cfg.log_first + index) + slot * BLOCK;
+    return base(r, r->cfg.log_first + index) + slot * r->slot;
+}
+static int in_log(const ring_t *r, uint32_t addr)
+{
+    return addr >= base(r, r->cfg.log_first) && addr < base(r, (uint32_t)r->cfg.log_first + r->cfg.log_sectors);
 }
 static void set_fault(ring_t *r, uint32_t addr)
 {
-    addr -= addr % BLOCK;
+    addr -= addr % size(r, in_log(r, addr) ? RECORD : META);
     if (!r->fault || r->fault_addr != addr) { r->fault_addr = addr; r->fault_tries = 0; }
     r->fault = 1;
 }
@@ -86,34 +100,34 @@ static void program(ring_t *r, uint32_t addr, const uint8_t *in, uint32_t bytes)
 {
     (void)r->cfg.flash->program(r->cfg.flash_ctx, addr, in, bytes);
 }
-static void program_commit(ring_t *r, uint32_t addr, uint32_t value)
+static void program_commit(ring_t *r, uint32_t addr, int kind, uint32_t value)
 {
     uint8_t b[4];
     put(b, value, 4);
-    program(r, addr + 60, b, 4);
+    program(r, addr + size(r, kind) - 4u, b, 4);
 }
 /* Reads one block until it is valid, or the same three times in a row. One valid
  * reading is enough: a CRC does not match by accident. */
 static int fetch(ring_t *r, uint32_t addr, int kind)
 {
     uint8_t *b = block(r);
-    uint32_t now, last = 0;
+    uint32_t now, last = 0, n = size(r, kind);
     unsigned i, same = 0, failed = 0;
     r->seen = 0;
     r->seen_seq = 0;
     for (i = 0; i < 8; ++i) {
         int body, commit;
-        if (r->cfg.flash->read(r->cfg.flash_ctx, addr, b, BLOCK) != EASY_SYNC_NOR_OK) {
+        if (r->cfg.flash->read(r->cfg.flash_ctx, addr, b, n) != EASY_SYNC_NOR_OK) {
             if (++failed < TRIES) continue;
             set_fault(r, addr);
             return FAILED;
         }
-        body = body_ok(b, kind);
-        commit = get32(b + 60) == COMMIT;
+        body = body_ok(b, kind, n);
+        commit = committed(b, n);
         if (body && commit) return VALID;
         if (body) { r->seen |= SEEN_BODY; r->seen_seq = get64(b); }
         if (commit) r->seen |= SEEN_COMMIT;
-        now = is_dead(b) ? 0 : easy_sync_crc32(b, BLOCK);  /* the rest may be unstable for ever */
+        now = is_dead(b, n) ? 0 : easy_sync_crc32(b, n);  /* the rest may be unstable for ever */
         same = same && now == last ? same + 1u : 1u;
         last = now;
         if (same == 3) return STABLE;
@@ -124,23 +138,24 @@ static int fetch(ring_t *r, uint32_t addr, int kind)
 static int settled(ring_t *r, uint32_t addr, int kind)
 {
     uint8_t *b = block(r);
+    uint32_t n = size(r, kind);
     unsigned i, noise = 0;
     for (i = 0; i < REREADS; ++i) {
-        if (!raw_read(r, addr, b, BLOCK)) return -1;
-        if (get32(b + 60) != COMMIT) return 0;
+        if (!raw_read(r, addr, b, n)) return -1;
+        if (!committed(b, n)) return 0;
         /* The body was stable before the commit was begun: once or twice is noise. */
-        if (!body_ok(b, kind) && ++noise >= TRIES) return 0;
+        if (!body_ok(b, kind, n) && ++noise >= TRIES) return 0;
     }
     return 1;
 }
 /* 1 done, 0 the bits do not settle, -1 no answer. */
-static int kill_slot(ring_t *r, uint32_t addr)
+static int kill_slot(ring_t *r, uint32_t addr, int kind)
 {
     uint8_t b[4];
     unsigned i;
-    program_commit(r, addr, 0);
+    program_commit(r, addr, kind, 0);
     for (i = 0; i < REREADS; ++i) {
-        if (!raw_read(r, addr + 60, b, 4)) return -1;
+        if (!raw_read(r, addr + size(r, kind) - 4u, b, 4)) return -1;
         if (get32(b) & COMMIT) return 0;
     }
     return 1;
@@ -158,10 +173,10 @@ static int revive(ring_t *r, uint32_t addr)
     unsigned i;
     int done = 0;
     for (i = 0; i < REREADS; ++i) {
-        if (!raw_read(r, addr, b, BLOCK)) return -1;
-        ones |= get32(b + 60);
-        if (done || !body_ok(b, RECORD)) continue;
-        program(r, addr, b, 60);
+        if (!raw_read(r, addr, b, r->slot)) return -1;
+        ones |= get32(b + r->slot - 4u);
+        if (done || !body_ok(b, RECORD, r->slot)) continue;
+        program(r, addr, b, r->slot - 4u);
         done = 1;
     }
     missing = ~ones & COMMIT;
@@ -201,7 +216,7 @@ static void probe(ring_t *r)
 {
     int f;
     if (!r->fault) return;
-    f = fetch(r, r->fault_addr, RECORD);
+    f = fetch(r, r->fault_addr, in_log(r, r->fault_addr) ? RECORD : META);
     if (f == VALID || f == STABLE) r->fault = 0;
     else if (f == VARIES && ++r->fault_tries >= TRIES) {
         uint32_t addr = r->fault_addr;
@@ -273,7 +288,7 @@ static void look(ring_t *r, uint32_t index, sector_t *s)
     s->kind = S_FREE;
     if (f == STABLE) {
         if (all(b, 0xFF, BLOCK)) return;
-        dead = is_dead(b);                         /* given up, or a removal was cut and it went on */
+        dead = is_dead(b, BLOCK);                         /* given up, or a removal was cut and it went on */
         if (get32(b) == ERASED && all(b + 4, 0xFF, BLOCK - 4u)) { s->kind = S_READY; return; }
     }
     /* Damaged header: the records know which journal they belong to. */
@@ -288,7 +303,7 @@ static void look(ring_t *r, uint32_t index, sector_t *s)
             s->lost_count = r->lost_count;
             return;
         }
-        if (f == VARIES || !all(b, 0xFF, BLOCK)) other = 1;
+        if (f == VARIES || !all(b, 0xFF, r->slot)) other = 1;
     }
     if (other && !dead) s->kind = S_UNKNOWN;
 }
@@ -386,6 +401,15 @@ static void recount(ring_t *r)
 /* ---- preparing a sector ------------------------------------------------------------ */
 static int write_meta(ring_t *r, uint64_t acked);
 
+/* What was wrong in there does not matter any more. */
+static void forget(ring_t *r, uint32_t sector)
+{
+    unsigned i;
+    for (i = 0; i < 4; ++i)
+        if (r->odd[i] != UINT32_MAX && r->odd[i] / r->cfg.sector_bytes == sector) r->odd[i] = UINT32_MAX;
+    if (r->ghost == sector) r->ghost = NO_SECTOR;
+    if (r->fault && r->fault_addr / r->cfg.sector_bytes == sector) r->fault = 0;
+}
 /* Something went wrong with this sector, once more. Always an error. */
 static int sector_failed(ring_t *r, uint32_t sector)
 {
@@ -407,6 +431,7 @@ static int sector_failed(ring_t *r, uint32_t sector)
         return EASY_SYNC_STORE_IO;
     r->chip_fault = 0;
     r->bad[i] = (uint16_t)sector;
+    forget(r, sector);
     r->tries = 0;
     r->meta_next = 0;
     r->ready = 0;                                  /* counted without this one */
@@ -422,7 +447,7 @@ static int blankness(ring_t *r, uint32_t sector)
     uint8_t b[BLOCK];
     uint32_t i;
     int marked = 0;
-    for (i = 0; i < slots(r); ++i) {
+    for (i = 0; i < marks(r); ++i) {
         if (!raw_read(r, base(r, sector) + i * BLOCK, b, BLOCK)) return -1;
         if (!i && get32(b) == ERASED) { marked = 1; memset(b, 0xFF, 4); }
         if (!all(b, 0xFF, BLOCK)) return 2;
@@ -444,7 +469,7 @@ static int prepare(ring_t *r, uint32_t sector)
          * not: nothing but an erase can cure them. */
         for (i = 0; i < TRIES; ++i) {
             if (!raw_read(r, at, b, BLOCK)) return EASY_SYNC_STORE_IO;
-            if (get32(b + 60) != COMMIT || !body_ok(b, HEADER)) break;
+            if (!committed(b, BLOCK) || !body_ok(b, HEADER, BLOCK)) break;
         }
         /* The third time it is erased all the same: every record in it is ACKed, and
          * if the erase fails too the sector is condemned below. */
@@ -457,6 +482,7 @@ static int prepare(ring_t *r, uint32_t sector)
     program(r, at, b, 4);
     if (!raw_read(r, at, b, 4)) return EASY_SYNC_STORE_IO;
     if (get32(b) != ERASED) return sector_failed(r, sector);
+    forget(r, sector);
     r->tries = r->condemned = r->chip_fault = 0;
     r->try_sector = NO_SECTOR;
     return EASY_SYNC_STORE_OK;
@@ -484,11 +510,11 @@ static int ready_meta(ring_t *r, uint32_t sector)
     if (!r->budget) return LATER;
     /* A newer record that did not read valid could do so after a torn erase, in cells
      * that keep nothing. Also one that reads dead: its removal may have been cut. */
-    for (i = 1; i < slots(r); ++i) {
+    for (i = 1; i < marks(r); ++i) {
         uint32_t addr = base(r, sector) + i * BLOCK;
         e = fetch(r, addr, META);
         if (e == FAILED) return EASY_SYNC_STORE_IO;
-        if (e != VALID && (r->seen & SEEN_BODY) && kill_slot(r, addr) < 0) return EASY_SYNC_STORE_IO;
+        if (e != VALID && (r->seen & SEEN_BODY) && kill_slot(r, addr, META) < 0) return EASY_SYNC_STORE_IO;
     }
     e = prepare(r, sector);
     if (e == EASY_SYNC_STORE_OK) r->meta_next = NEXT_READY;
@@ -502,14 +528,14 @@ static int write_meta(ring_t *r, uint64_t acked)
     unsigned i;
     int e;
     addr = base(r, (uint32_t)r->cfg.meta_first + r->meta_sector) + r->meta_slot * BLOCK;
-    if (r->meta_torn && kill_slot(r, addr - BLOCK) < 0) return EASY_SYNC_STORE_IO;
+    if (r->meta_torn && kill_slot(r, addr - BLOCK, META) < 0) return EASY_SYNC_STORE_IO;
     r->meta_torn = 0;
-    if (r->meta_suspect && r->meta_slot < slots(r)) {
-        if (kill_slot(r, addr) < 0) return EASY_SYNC_STORE_IO;
+    if (r->meta_suspect && r->meta_slot < marks(r)) {
+        if (kill_slot(r, addr, META) < 0) return EASY_SYNC_STORE_IO;
         ++r->meta_slot;
     }
     r->meta_suspect = 0;
-    if (r->meta_slot >= slots(r)) {
+    if (r->meta_slot >= marks(r)) {
         sector = next_meta(r);
         if (sector == NO_SECTOR) { r->ack_failed = 1; return EASY_SYNC_STORE_IO; }
         e = ready_meta(r, sector);
@@ -518,6 +544,7 @@ static int write_meta(ring_t *r, uint64_t acked)
         r->meta_slot = 1;
         r->meta_next = NEXT_DIRTY;
     }
+    if (r->generation == UINT32_MAX) { r->ack_failed = 1; return EASY_SYNC_STORE_IO; }     /* a chip wears out long before */
     addr = base(r, (uint32_t)r->cfg.meta_first + r->meta_sector) + r->meta_slot * BLOCK;
     ++r->meta_slot;
     ++r->generation;                               /* a new one for every attempt */
@@ -533,12 +560,12 @@ static int write_meta(ring_t *r, uint64_t acked)
     put(b + 32, r->cfg.log_first, 2);
     put(b + 34, r->cfg.log_sectors, 2);
     for (i = 0; i < EASY_SYNC_NOR_BAD_MAX; ++i) put(b + 36 + 2 * i, r->bad[i], 2);
-    seal(b, META);
+    seal(b, META, BLOCK);
     crc = get32(b + 56);
     program(r, addr, b, 60);
     e = raw_read(r, addr, b, BLOCK);
-    if (e && body_ok(b, META) && get32(b + 56) == crc) {
-        program_commit(r, addr, COMMIT);
+    if (e && body_ok(b, META, BLOCK) && get32(b + 56) == crc) {
+        program_commit(r, addr, META, COMMIT);
         if (fetch(r, addr, META) == VALID && get32(b + 56) == crc) {
             r->meta_addr = addr;
             r->meta_dirty = r->list_dirty = r->ack_failed = 0;
@@ -581,7 +608,7 @@ static int zero_header(ring_t *r, uint16_t i)
     uint8_t *b = block(r);
     memset(b, 0, BLOCK);
     program(r, slot_addr(r, i, 0), b, BLOCK);
-    return raw_read(r, slot_addr(r, i, 0), b, BLOCK) && is_dead(b);
+    return raw_read(r, slot_addr(r, i, 0), b, BLOCK) && is_dead(b, BLOCK);
 }
 static int step_back(ring_t *r);
 /* The ring moves on; the next record gets newest + 1. */
@@ -622,11 +649,11 @@ static int open_sector(ring_t *r)
     put(b + 40, r->cfg.log_first, 2);
     put(b + 42, r->cfg.log_sectors, 2);
     put(b + 44, lost_count, 8);
-    seal(b, HEADER);
+    seal(b, HEADER, BLOCK);
     crc = get32(b + 56);
-    program(r, at + 4u, b + 4, 56);
-    if (raw_read(r, at, b, BLOCK) && body_ok(b, HEADER) && get32(b + 56) == crc) {
-        program_commit(r, at, COMMIT);
+    program(r, at, b, 60);                         /* with the ERASED mark, which is no use afterwards */
+    if (raw_read(r, at, b, BLOCK) && body_ok(b, HEADER, BLOCK) && get32(b + 56) == crc) {
+        program_commit(r, at, HEADER, COMMIT);
         if (fetch(r, at, HEADER) == VALID) {
             if (!r->has_tail) { r->oldest = i; r->oldest_first = r->newest + 1u; r->oldest_lost = lost_count; r->last_sector = r->keep = i; }
             r->has_tail = 1;
@@ -671,11 +698,12 @@ static void reset(ring_t *r)
     memset(r->bad, 0xFF, sizeof r->bad);
     memset(r->odd, 0xFF, sizeof r->odd);
     r->cfg = cfg;
+    r->slot = (uint16_t)slot_bytes(cfg.record_bytes);
     r->append_erases = erases;
     r->state = EASY_SYNC_STORE_NOT_READY;
     r->info.result = EASY_SYNC_NOR_OPEN_RETRY;
-    r->try_sector = r->hint_sector = NO_SECTOR;
-    r->meta_slot = (uint16_t)slots(r);
+    r->try_sector = r->hint_sector = r->ghost = NO_SECTOR;
+    r->meta_slot = (uint16_t)marks(r);
 }
 static void use_journal(ring_t *r, uint64_t id)
 {
@@ -683,32 +711,37 @@ static void use_journal(ring_t *r, uint64_t id)
     put(r->block, r->cfg.device_id, 8);
     put(r->block + 8, id, 8);
 }
-/* Finds the newest meta record. Returns 0 when the flash did not answer. */
+/* Finds the newest meta record of this device. The highest generation and `any_meta`
+ * are over all valid ones, whoever wrote them. Returns 0 when the flash did not
+ * answer. */
 static int scan_meta(ring_t *r, uint8_t *strange, int *mixed)
 {
     uint8_t *b = block(r);
-    uint32_t s, i, last, k, best = 0;
+    uint32_t s, i, last, k, best = 0, newest = 0;
     int f, here, torn;
     uint64_t id = 0;
     for (s = 0; s < r->cfg.meta_sectors; ++s) {
         last = 0;
         here = torn = 0;
-        for (i = 1; i < slots(r); ++i) {
+        for (i = 1; i < marks(r); ++i) {
             uint32_t addr = base(r, r->cfg.meta_first + s) + i * BLOCK, generation;
             uint8_t a;
             f = fetch(r, addr, META);
             if (f == FAILED) return 0;
             if (f != STABLE || !all(b, 0xFF, BLOCK)) { last = i; torn = f != VALID; }
             generation = f == VALID ? get32(b) : (uint32_t)r->seen_seq;
-            if (f != VALID) {                      /* never use its number again */
-                if ((r->seen & SEEN_BODY) && b[4] == EASY_SYNC_NOR_FORMAT && generation > r->generation) r->generation = generation;
-                continue;
+            /* Never use a number again, not even one that did not read valid. */
+            if ((f == VALID || (r->seen & SEEN_BODY)) && generation > r->generation) r->generation = generation;
+            if (f != VALID) continue;
+            if (!r->any_meta || generation >= newest) {
+                newest = generation;
+                r->any_meta = addr;
+                r->other_id = b[4] == EASY_SYNC_NOR_FORMAT ? get64(b + 16) : 0;
             }
             a = alien(r, b, 32, 8);
             if (a) { *strange |= a; continue; }
             if (id && get64(b + 16) != id) *mixed = 1;
             id = get64(b + 16);
-            if (generation > r->generation) r->generation = generation;
             if (r->meta_addr && generation < best) continue;
             best = generation;
             here = 1;
@@ -721,11 +754,12 @@ static int scan_meta(ring_t *r, uint8_t *strange, int *mixed)
         }
         if (here) { r->meta_slot = (uint16_t)(last + 1u); r->meta_torn = torn != 0; }
     }
-    r->meta_suspect = r->meta_addr && r->meta_slot < slots(r);
+    r->meta_suspect = r->meta_addr && r->meta_slot < marks(r);
     return 1;
 }
 static easy_sync_nor_open_t closed(ring_t *r, easy_sync_nor_open_t why)
 {
+    if (!r->info.journal_id) r->info.journal_id = r->other_id;
     r->state = why == EASY_SYNC_NOR_OPEN_RETRY ? EASY_SYNC_STORE_NOT_READY : EASY_SYNC_STORE_CLOSED;
     return r->info.result = why;
 }
@@ -769,7 +803,7 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
     sector_t s;
     if (r->acked > published) published = r->acked;
     if (!derived) {
-        program_commit(r, slot_addr(r, r->tail, 0), COMMIT);
+        program_commit(r, slot_addr(r, r->tail, 0), HEADER, COMMIT);
         header = settled(r, slot_addr(r, r->tail, 0), HEADER);
         if (header < 0) return 0;
     }
@@ -777,7 +811,7 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
         addr = slot_addr(r, r->tail, i);
         f = fetch(r, addr, RECORD);
         if (f == FAILED) return 0;
-        if (f == STABLE && all(b, 0xFF, BLOCK)) continue;
+        if (f == STABLE && all(b, 0xFF, r->slot)) continue;
         last = i;
         if (f == VALID) {
             seq = get64(b);
@@ -785,9 +819,9 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
             if (seq > top) { before = top; top = seq; newest_slot = i; }
             continue;
         }
-        if (f == STABLE && is_dead(b)) {
+        if (f == STABLE && is_dead(b, r->slot)) {
             /* The removal of a complete record may have been cut. */
-            if ((r->seen & SEEN_BODY) && kill_slot(r, addr) < 0) return 0;
+            if ((r->seen & SEEN_BODY) && kill_slot(r, addr, RECORD) < 0) return 0;
             dead = i;
             continue;
         }
@@ -802,7 +836,7 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
         }
         if (k && seq > top && !(have_mark && seq > published)) k = 1;
         else {
-            f = kill_slot(r, addr);
+            f = kill_slot(r, addr, RECORD);
             if (f < 0) return 0;
             if (f && k && seq > top) dropped = seq;
             if (f) continue;
@@ -811,8 +845,8 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
             f = revive(r, addr);                   /* the next opening must see it too */
             if (f < 0) return 0;
             if (f == 1) { used = 1; before = top; top = seq; newest_slot = i; continue; }
-            if (f == 2 && !(have_mark && seq <= published)) {
-                f = kill_slot(r, addr);
+            if (f == 2 && seq > published) {       /* never one that was published */
+                f = kill_slot(r, addr, RECORD);
                 if (f < 0) return 0;
                 if (f) continue;
             }
@@ -822,15 +856,15 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
         if (seq > top) { used = 1; top = seq; newest_slot = 0; }
     }
     /* It may have been killed only half: it must not look blank next time. */
-    if (dead && dead == last && kill_slot(r, slot_addr(r, r->tail, dead)) < 0) return 0;
+    if (dead && dead == last && kill_slot(r, slot_addr(r, r->tail, dead), RECORD) < 0) return 0;
     if (newest_slot) {
         addr = slot_addr(r, r->tail, newest_slot);
-        program_commit(r, addr, COMMIT);
+        program_commit(r, addr, RECORD, COMMIT);
         f = settled(r, addr, RECORD);
         if (f < 0) return 0;
         if (!f) {
             if (!bus_ok(r)) return 0;
-            k = have_mark && top > published ? kill_slot(r, addr) : 0;
+            k = have_mark && top > published ? kill_slot(r, addr, RECORD) : 0;
             if (k < 0) return 0;
             if (k) { dropped = top; top = before; if (before == r->tail_first - 1u) used = 0; }
             else add_odd(r, addr);
@@ -849,6 +883,31 @@ static int settle_tail(ring_t *r, int derived, int have_mark, uint64_t published
         if (r->fault) return 0;
         r->tail_slot = (uint16_t)slots(r);
         r->slot_suspect = 0;
+    }
+    return 1;
+}
+/* The header behind the tail may have been cut. If records went on in the tail, it
+ * could come alive later with the number of the first of them and hide them all. So
+ * it is made 0 first, or, where that does not hold, the sector is erased before the
+ * next append. Returns 0 when the flash did not answer. */
+static int drop_ghost(ring_t *r)
+{
+    uint16_t i = candidate(r);
+    uint8_t *b = block(r);
+    uint32_t at = slot_addr(r, i, 0);
+    sector_t s;
+    unsigned k;
+    if (!r->has_tail || i == r->tail) return 1;
+    look(r, i, &s);
+    if (s.kind == S_FAILED) return 0;
+    /* It may read valid by now. A sector really in use there begins with old numbers. */
+    if (s.kind == S_READY || s.kind == S_UNKNOWN || (s.kind == S_DATA && s.first <= r->top)) return 1;
+    if (!raw_read(r, at, b, BLOCK)) return 0;
+    if (all(b, 0xFF, BLOCK)) return 1;
+    (void)zero_header(r, i);
+    for (k = 0; k < REREADS; ++k) {
+        if (!raw_read(r, at, b, BLOCK)) return 0;
+        if (!is_dead(b, BLOCK)) { r->ghost = (uint16_t)(r->cfg.log_first + i); break; }
     }
     return 1;
 }
@@ -903,6 +962,7 @@ easy_sync_nor_open_t easy_sync_nor_ring_open(ring_t *r, const easy_sync_nor_mark
         if (f == FAILED) return closed(r, EASY_SYNC_NOR_OPEN_RETRY);
         if (f != VALID) continue;
         k = alien(r, b, 40, 8);
+        if (k && !r->other_id && b[4] == EASY_SYNC_NOR_FORMAT) r->other_id = get64(b + 16);
         if (k) strange |= (uint8_t)k;
         else use_journal(r, get64(b + 16));
     }
@@ -952,10 +1012,10 @@ easy_sync_nor_open_t easy_sync_nor_ring_open(ring_t *r, const easy_sync_nor_mark
      * may still be one that decays, so it is written anew before anything relies on it. */
     r->meta_dirty = 1;
     if (r->meta_addr) {
-        program_commit(r, r->meta_addr, COMMIT);
+        program_commit(r, r->meta_addr, META, COMMIT);
         if (settled(r, r->meta_addr, META) < 0) return closed(r, EASY_SYNC_NOR_OPEN_RETRY);
     }
-    if (r->has_tail && !settle_tail(r, derived, have_mark, mark)) return closed(r, EASY_SYNC_NOR_OPEN_RETRY);
+    if (r->has_tail && (!settle_tail(r, derived, have_mark, mark) || !drop_ghost(r))) return closed(r, EASY_SYNC_NOR_OPEN_RETRY);
     if (r->top > r->newest) r->newest = r->top;
     /* Half erased and all ACKed: not worth keeping. */
     look(r, r->oldest, &s);
@@ -987,8 +1047,8 @@ easy_sync_nor_open_t easy_sync_nor_ring_open(ring_t *r, const easy_sync_nor_mark
 static int is_record(ring_t *r, uint32_t addr, uint64_t seq)
 {
     uint8_t *b = block(r);
-    return r->cfg.flash->read(r->cfg.flash_ctx, addr, b, BLOCK) == EASY_SYNC_NOR_OK &&
-           get32(b + 60) == COMMIT && get64(b) == seq && body_ok(b, RECORD);
+    return r->cfg.flash->read(r->cfg.flash_ctx, addr, b, r->slot) == EASY_SYNC_NOR_OK &&
+           committed(b, r->slot) && get64(b) == seq && body_ok(b, RECORD, r->slot);
 }
 /* A blank slot is not the end: a torn one may read blank with records behind it. */
 static uint32_t slots_used(const ring_t *r, uint16_t at)
@@ -1033,6 +1093,23 @@ static int find(ring_t *r, uint64_t seq)
     set_fault(r, trouble);
     return EASY_SYNC_STORE_IO;
 }
+/* Why flag bit 0 is on: EASY_SYNC_NOR_FAULT_*. */
+static unsigned faults(const ring_t *r)
+{
+    return (r->fault ? EASY_SYNC_NOR_FAULT_READ : 0u) | (r->locked ? EASY_SYNC_NOR_FAULT_UNSURE : 0u) |
+           (r->ack_failed ? EASY_SYNC_NOR_FAULT_ACK : 0u) | (r->chip_fault ? EASY_SYNC_NOR_FAULT_CHIP : 0u) |
+           (r->bad[EASY_SYNC_NOR_BAD_MAX - 1u] != NO_SECTOR ? EASY_SYNC_NOR_FAULT_LIST : 0u) |
+           (r->cfg.meta_sectors - count_bad(r, r->cfg.meta_first, r->cfg.meta_sectors) < 2u ? EASY_SYNC_NOR_FAULT_META : 0u);
+}
+/* Whether the next append can be expected to work. A record that cannot be read has no
+ * say in it; an erase that keeps failing has, once there is no erased place left. */
+static int can_append(const ring_t *r)
+{
+    if (r->state != EASY_SYNC_STORE_OK || r->locked || r->newest == UINT64_MAX || !r->free_records) return 0;
+    if (slots_left(r) && (r->ghost == NO_SECTOR || !r->chip_fault)) return 1;
+    if (r->list_dirty && r->ack_failed) return 0;
+    return r->ready || !r->chip_fault;
+}
 static int get_status(void *ctx, easy_sync_store_status_t *out)
 {
     const ring_t *r = ctx;
@@ -1047,9 +1124,7 @@ static int get_status(void *ctx, easy_sync_store_status_t *out)
     out->acked_seq = r->acked;
     out->free_records = r->free_records;
     out->record_bytes = r->cfg.record_bytes;
-    if (r->fault || r->locked || r->ack_failed || r->chip_fault || r->bad[EASY_SYNC_NOR_BAD_MAX - 1u] != NO_SECTOR ||
-        r->cfg.meta_sectors - count_bad(r, r->cfg.meta_first, r->cfg.meta_sectors) < 2u)
-        flags |= EASY_SYNC_FLAG_STORAGE_ERROR;
+    if (faults(r)) flags |= EASY_SYNC_FLAG_STORAGE_ERROR;
     if (r->free_records <= r->cfg.nearly_full_records) flags |= EASY_SYNC_FLAG_NEARLY_FULL;
     if (!r->free_records) flags |= EASY_SYNC_FLAG_FULL;
     if (r->acked < r->lost_through || (r->newest > r->top && r->acked < r->newest) ||
@@ -1084,9 +1159,15 @@ static int append(void *ctx, const uint8_t *record, uint64_t *seq_out)
     probe(r);
     r->budget = 1;
     if (r->slot_suspect && r->newest == r->top) {  /* looks blank, may be half written */
-        if (kill_slot(r, slot_addr(r, r->tail, r->tail_slot)) < 0) return EASY_SYNC_STORE_IO;
+        if (kill_slot(r, slot_addr(r, r->tail, r->tail_slot), RECORD) < 0) return EASY_SYNC_STORE_IO;
         ++r->tail_slot;
         r->slot_suspect = 0;
+    }
+    if (r->ghost != NO_SECTOR) {
+        e = prepare(r, r->ghost);
+        if (!r->budget) ++r->append_erases;
+        if (e != EASY_SYNC_STORE_OK) return EASY_SYNC_STORE_IO;
+        r->ready = 1;                              /* it is the next one */
     }
     if (!slots_left(r)) {
         e = open_sector(r);
@@ -1100,16 +1181,17 @@ static int append(void *ctx, const uint8_t *record, uint64_t *seq_out)
     }
     addr = slot_addr(r, r->tail, r->tail_slot++);
     put(b, r->newest + 1u, 8);
-    memcpy(b + 8, record, EASY_SYNC_NOR_RECORD_BYTES);
-    seal(b, RECORD);
-    crc = get32(b + 56);
-    program(r, addr, b, 60);
-    if (!raw_read(r, addr, b, BLOCK) || !body_ok(b, RECORD) || get32(b + 56) != crc) {
-        (void)kill_slot(r, addr);
+    memset(b + 8, 0, r->slot - 16u);
+    memcpy(b + 8, record, r->cfg.record_bytes);
+    seal(b, RECORD, r->slot);
+    crc = get32(b + r->slot - 8u);
+    program(r, addr, b, r->slot - 4u);
+    if (!raw_read(r, addr, b, r->slot) || !body_ok(b, RECORD, r->slot) || get32(b + r->slot - 8u) != crc) {
+        (void)kill_slot(r, addr, RECORD);
         return slot_failed(r);
     }
     for (i = 0; i < 2; ++i) {
-        program_commit(r, addr, COMMIT);
+        program_commit(r, addr, RECORD, COMMIT);
         if (fetch(r, addr, RECORD) == VALID) break;
     }
     if (i == 2) { r->locked = 1; count_free(r); return EASY_SYNC_STORE_UNSURE; }
@@ -1128,7 +1210,7 @@ static int read_record(void *ctx, uint64_t seq, uint8_t *record)
     if (r->state != EASY_SYNC_STORE_OK) return r->state;
     probe(r);
     e = find(r, seq);
-    if (e == EASY_SYNC_STORE_OK) memcpy(record, block(r) + 8, EASY_SYNC_NOR_RECORD_BYTES);
+    if (e == EASY_SYNC_STORE_OK) memcpy(record, block(r) + 8, r->cfg.record_bytes);
     return e;
 }
 static int next_readable(void *ctx, uint64_t from, uint64_t *seq_out)
@@ -1209,25 +1291,54 @@ static int maintain(void *ctx)
 const easy_sync_store_t easy_sync_nor_ring_store = {get_status, append, read_record, next_readable, persist_ack, maintain};
 
 /* ---- creating and declaring lost ---------------------------------------------------------------- */
-int easy_sync_nor_ring_create_begin(ring_t *r, uint64_t journal_id, uint64_t floor)
+/* What open found decides whether something could be lost. */
+static int may_create(const ring_t *r, uint64_t journal_id, uint64_t floor, uint64_t destroy)
+{
+    uint64_t old = r->info.journal_id;
+    switch (r->info.result) {
+    case EASY_SYNC_NOR_OPEN_EMPTY: case EASY_SYNC_NOR_OPEN_LOST:
+        return 1;                                  /* no records */
+    case EASY_SYNC_NOR_OPEN_CREATING:
+        if (journal_id == old && floor == r->info.floor) return 1;         /* go on */
+        break;
+    case EASY_SYNC_NOR_OPEN_OK:
+        /* The same id again: a cut would leave old records that look like new ones. */
+        if (r->locked || (r->has_tail && journal_id == old)) return 0;
+        if (r->newest <= r->acked) return 1;
+        break;
+    case EASY_SYNC_NOR_OPEN_FOREIGN: case EASY_SYNC_NOR_OPEN_GEOMETRY: case EASY_SYNC_NOR_OPEN_MIXED:
+    case EASY_SYNC_NOR_OPEN_UNKNOWN: case EASY_SYNC_NOR_OPEN_VERSION:
+        if (journal_id == old) return 0;
+        break;
+    default:                                       /* not opened yet, or no answer */
+        return 0;
+    }
+    return destroy && destroy == (old ? old : EASY_SYNC_NOR_DESTROY_UNKNOWN);
+}
+int easy_sync_nor_ring_create_begin(ring_t *r, uint64_t journal_id, uint64_t floor, uint64_t destroy)
 {
     uint8_t strange = 0;
     int mixed = 0, same;
-    if (!r->cfg.flash || !journal_id || floor == UINT64_MAX) return EASY_SYNC_STORE_CLOSED;
+    if (!r->cfg.flash || !journal_id || journal_id == EASY_SYNC_NOR_DESTROY_UNKNOWN || floor == UINT64_MAX ||
+        !may_create(r, journal_id, floor, destroy)) return EASY_SYNC_STORE_CLOSED;
     reset(r);
     if (!scan_meta(r, &strange, &mixed)) return EASY_SYNC_STORE_IO;
     same = r->creating && r->info.journal_id == journal_id && r->acked == floor;
     if (!same) {
         memset(r->bad, 0xFF, sizeof r->bad);       /* every sector gets a new chance */
-        r->meta_slot = (uint16_t)slots(r);         /* the intention goes into its own sector */
+        /* The intention goes into a sector of its own, never into the one with the
+         * newest record, whoever wrote that. */
+        r->meta_slot = (uint16_t)marks(r);
         r->meta_next = NEXT_DIRTY;
+        r->meta_addr = r->any_meta;
+        if (r->any_meta) r->meta_sector = (uint16_t)(r->any_meta / r->cfg.sector_bytes - r->cfg.meta_first);
     }
-    r->meta_suspect = same && r->meta_slot < slots(r);
+    r->meta_suspect = same && r->meta_slot < marks(r);
     use_journal(r, journal_id);
     r->state = EASY_SYNC_STORE_CLOSED;
     r->info.result = EASY_SYNC_NOR_OPEN_CREATING;
     r->info.floor = r->acked = floor;
-    r->creating = same ? 2 : 1;
+    r->creating = 1;                               /* said again when going on: the old one may decay */
     return EASY_SYNC_STORE_OK;
 }
 int easy_sync_nor_ring_create_step(ring_t *r)
@@ -1301,18 +1412,24 @@ int easy_sync_nor_ring_init(ring_t *r, const easy_sync_nor_ring_config_t *cfg)
     r->state = EASY_SYNC_STORE_NOT_READY;
     r->info.result = EASY_SYNC_NOR_OPEN_NEVER;
     if (!cfg || !cfg->flash || !cfg->flash->read || !cfg->flash->program || !cfg->flash->erase || !cfg->device_id ||
-        cfg->record_bytes != EASY_SYNC_NOR_RECORD_BYTES || cfg->sector_bytes < 256u || cfg->sector_bytes > 32768u ||
-        (cfg->sector_bytes & (cfg->sector_bytes - 1u)) || cfg->meta_sectors < 2u || cfg->log_sectors < 4u)
+        !cfg->record_bytes || cfg->record_bytes > EASY_SYNC_NOR_RECORD_MAX ||
+        cfg->sector_bytes < 4u * slot_bytes(cfg->record_bytes) || cfg->sector_bytes > 32768u || (cfg->sector_bytes & (cfg->sector_bytes - 1u)) || cfg->meta_sectors < 2u || cfg->log_sectors < 4u)
         return EASY_SYNC_ERR_ARG;
     meta_end = (uint32_t)cfg->meta_first + cfg->meta_sectors;
     log_end = (uint32_t)cfg->log_first + cfg->log_sectors;
     if (meta_end > NO_SECTOR || log_end > NO_SECTOR || (cfg->meta_first < log_end && cfg->log_first < meta_end))
         return EASY_SYNC_ERR_ARG;
     r->cfg = *cfg;
+    r->slot = (uint16_t)slot_bytes(cfg->record_bytes);
     if (!r->cfg.ready_sectors) r->cfg.ready_sectors = 1;
     return EASY_SYNC_OK;
 }
-void easy_sync_nor_ring_info(const ring_t *r, easy_sync_nor_ring_info_t *out) { *out = r->info; }
+void easy_sync_nor_ring_info(const ring_t *r, easy_sync_nor_ring_info_t *out)
+{
+    *out = r->info;
+    out->append_ok = (uint8_t)can_append(r);
+    out->faults = (uint8_t)(r->state == EASY_SYNC_STORE_OK ? faults(r) : 0u);
+}
 void easy_sync_nor_ring_stats(const ring_t *r, easy_sync_nor_ring_stats_t *out)
 {
     memset(out, 0, sizeof *out);
@@ -1326,22 +1443,31 @@ void easy_sync_nor_ring_stats(const ring_t *r, easy_sync_nor_ring_stats_t *out)
 }
 
 /* ---- reading without opening -------------------------------------------------------------------------- */
-static int export_read(easy_sync_nor_export_t *e, uint32_t addr, int kind)
+static int export_read(easy_sync_nor_export_t *e, uint32_t addr, int kind, uint32_t n)
 {
     uint8_t *b = e->block + 16;
     unsigned i, failed = 0;
     for (i = 0; i < 3; ++i) {
-        if (e->read(e->ctx, addr, b, BLOCK) != EASY_SYNC_NOR_OK) { ++failed; continue; }
-        if (get32(b + 60) == COMMIT && body_ok(b, kind)) return VALID;
-        if (all(b, 0xFF, BLOCK)) break;
+        if (e->read(e->ctx, addr, b, n) != EASY_SYNC_NOR_OK) { ++failed; continue; }
+        if (committed(b, n) && body_ok(b, kind, n)) return VALID;
+        if (all(b, 0xFF, n)) break;
     }
     return failed ? FAILED : STABLE;
 }
-static void remember_ids(easy_sync_nor_export_t *e, const uint8_t *ids)
+/* A header or meta record: 0 when it cannot be interpreted. */
+static int known(const easy_sync_nor_export_t *e, const uint8_t *b)
+{
+    return b[4] == EASY_SYNC_NOR_FORMAT && b[6] && b[6] <= EASY_SYNC_NOR_RECORD_MAX &&
+           4u * slot_bytes(b[6]) <= e->sector_bytes;
+}
+static void remember_ids(easy_sync_nor_export_t *e, const uint8_t *b)
 {
     unsigned i;
-    for (i = 0; i < e->id_count; ++i) if (!memcmp(e->ids[i], ids, 16)) return;
-    if (e->id_count < 4) memcpy(e->ids[e->id_count++], ids, 16);
+    if (!known(e, b)) return;
+    for (i = 0; i < e->id_count; ++i) if (!memcmp(e->ids[i], b + 8, 16) && e->sizes[i] == b[6]) return;
+    if (e->id_count == 4) return;
+    e->sizes[e->id_count] = b[6];
+    memcpy(e->ids[e->id_count++], b + 8, 16);
 }
 int easy_sync_nor_export_begin(easy_sync_nor_export_t *e)
 {
@@ -1355,44 +1481,50 @@ int easy_sync_nor_export_begin(easy_sync_nor_export_t *e)
     per = e->sector_bytes / BLOCK;
     for (i = 0; i < e->meta_sectors; ++i)
         for (k = 1; k < per; ++k) {
-            f = export_read(e, (e->meta_first + i) * e->sector_bytes + k * BLOCK, META);
-            if (f == VALID && b[4] == EASY_SYNC_NOR_FORMAT) remember_ids(e, b + 8);
+            f = export_read(e, (e->meta_first + i) * e->sector_bytes + k * BLOCK, META, BLOCK);
+            if (f == VALID) remember_ids(e, b);
             failed |= f == FAILED;
         }
     for (i = 0; i < e->log_sectors; ++i) {
-        f = export_read(e, (e->log_first + i) * e->sector_bytes, HEADER);
-        if (f == VALID && b[4] == EASY_SYNC_NOR_FORMAT) remember_ids(e, b + 8);
+        f = export_read(e, (e->log_first + i) * e->sector_bytes, HEADER, BLOCK);
+        if (f == VALID) remember_ids(e, b);
         failed |= f == FAILED;
     }
     return failed ? EASY_SYNC_STORE_IO : EASY_SYNC_STORE_OK;
 }
+/* e->next counts places of 64 bytes. */
 int easy_sync_nor_export_next(easy_sync_nor_export_t *e, easy_sync_nor_export_record_t *out)
 {
     uint8_t *b = e->block + 16;
-    uint32_t per = e->sector_bytes / BLOCK, addr;
+    uint32_t per = e->sector_bytes / BLOCK, addr, at, n;
     unsigned i;
     int f;
     while (e->next < e->log_sectors * per) {
+        at = e->next % per * BLOCK;
         addr = e->log_first * e->sector_bytes + e->next * BLOCK;
-        if (e->next % per == 0) {                  /* which journal is this sector from */
-            f = export_read(e, addr, HEADER);
-            e->id_only = 0;
-            if (f == VALID && b[4] != EASY_SYNC_NOR_FORMAT) { e->next += per; continue; }
-            if (f == VALID) { memcpy(e->block, b + 8, 16); e->id_only = 1; }
+        if (!at) {                                 /* which journal is this sector from */
+            f = export_read(e, addr, HEADER, BLOCK);
+            e->size_only = 0;
+            if (f == VALID && !known(e, b)) { e->next += per; continue; }
+            if (f == VALID) { memcpy(e->block, b + 8, 16); e->size_only = b[6]; }
             ++e->next;
         } else {
             ++e->next;
             f = STABLE;
-            for (i = 0; i < (e->id_only ? 1u : e->id_count) && f == STABLE; ++i) {
-                if (!e->id_only) memcpy(e->block, e->ids[i], 16);
-                f = export_read(e, addr, RECORD);
+            for (i = 0; i < (e->size_only ? 1u : e->id_count) && f == STABLE; ++i) {
+                out->record_bytes = e->size_only ? e->size_only : e->sizes[i];
+                n = slot_bytes(out->record_bytes);
+                if (at % n) continue;
+                if (!e->size_only) memcpy(e->block, e->ids[i], 16);
+                f = export_read(e, addr, RECORD, n);
             }
             if (f == VALID) {
+                e->next += slot_bytes(out->record_bytes) / BLOCK - 1u;
                 out->device_id = get64(e->block);
                 out->journal_id = get64(e->block + 8);
                 out->seq = get64(b);
                 out->sector = (uint16_t)(addr / e->sector_bytes);
-                memcpy(out->record, b + 8, EASY_SYNC_NOR_RECORD_BYTES);
+                memcpy(out->record, b + 8, out->record_bytes);
                 return EASY_SYNC_STORE_OK;
             }
         }
