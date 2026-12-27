@@ -447,6 +447,16 @@ Bình thường chỉ giảm tối đa một lần. Nhiều hơn nghĩa là có 
 
 Mỗi header một lần đọc. Mỗi khối trống hoặc hỏng ở meta và đuôi phải đọc 3 lần giống nhau. Củng cố record cuối, header đuôi và meta: 3 × 16 lần. Mỗi header hỏng thêm tối đa 63 × 3 lần.
 
+**CRC khi mở (27/12/2026).** Giảm phần tính toán, không đổi số lần đọc và không đổi định dạng:
+
+- **Khối toàn `0xFF`** không tính CRC. `fetch` vẫn đọc cho tới khi ba lần liên tiếp giống nhau; nó chỉ ghi nhận "trắng" thay cho giá trị CRC. Giá trị này khác giá trị của slot chết, nên khối lúc trắng lúc chết vẫn là không ổn định.
+- **CRC-32 dùng bảng 16 phần tử** (64 byte, hằng, nằm trong flash). So sánh ở mục 10.
+- **Khác biệt duy nhất so với bản cũ là khi CRC 32 bit trùng tình cờ**, khoảng 1 trên 4 tỉ:
+  - Slot record trắng mà CRC của hai ID cộng 0xFF tình cờ bằng `0xFFFFFFFF`. Bản cũ coi thân đó là đúng, với `seq` = 2^64 − 1; bản mới coi là trắng. Chỉ có tác dụng nếu slot còn lúc trắng lúc không.
+  - Khối đổi giữa trắng và một nội dung có cùng CRC. Bản cũ coi là ổn định, bản mới thì không.
+
+  Với header và meta, trường hợp đầu không xảy ra: CRC của 52 và 56 byte 0xFF khác `0xFFFFFFFF`.
+
 `free_records` tính từ khoảng cách vật lý giữa đuôi và sector chứa `acked_seq + 1`, trừ sector hỏng và slot bị nghi ngờ. Mỗi lần ACK mất khoảng 11 lần đọc, không phải quét.
 
 ## 7. Sector hỏng
@@ -570,6 +580,27 @@ SPI 10,5 MHz: 0,76 µs mỗi byte, đọc 64 byte mất 52 µs. **Đây là tín
 
 Nếu mỗi lần đọc tốn thêm 20 µs phần mềm thì mở 2.032 sector thêm khoảng 50 ms.
 
+**Đo thật và ước tính sau khi giảm CRC (27/12/2026).** Bảng trên thấp hơn thực tế. S4B-1 đo trên W25Q64FV, 2.032 sector, bản `-Og`, 168 MHz, bằng bản **chưa** giảm CRC. Bản mới **chưa đo trên board**.
+
+| Mở, trung vị | Gần trống (4.280 record) | Đầy vòng |
+|---|---:|---:|
+| Đo, bản cũ | 1.252 ms | 452 ms |
+| Số lần đọc | 6.530 | 2.705 (không đổi) |
+| Byte phải tính CRC, cũ → mới (đếm trên mô hình) | 786.000 → 12.000 | 199.000 → 115.000 |
+| **Ước tính, bản mới** | **850–895 ms** | **360–375 ms** |
+
+Cách tính: lấy số đo trừ thời gian CRC cũ (85–95 chu kỳ mỗi byte), cộng CRC mới (khoảng 20 chu kỳ mỗi byte) và phần kiểm tra trắng (khoảng 9 chu kỳ mỗi byte). Số chu kỳ đếm từ mã máy `-Og`, cộng với thời gian chờ flash, không phải số đo. Phần còn lại gần như toàn bộ là đọc SPI, 125 µs mỗi lần 64 byte; giảm tiếp là việc của driver.
+
+So hai cỡ bảng CRC trên Cortex-M4 (GCC 14.2):
+
+| | Từng bit | Bảng 16 | Bảng 256 |
+|---|---:|---:|---:|
+| Bảng, byte | 0 | 64 | 1.024 |
+| Mã, byte, `-Og` / `-Os` | 84 / 48 | 56 / 56 | 52 / 44 |
+| Chu kỳ mỗi byte, `-Og` [ước tính] | 85–95 | khoảng 20 | 16 khi trúng cache, khoảng 20 khi trượt |
+
+Chọn bảng 16. Cache dữ liệu của flash STM32F4 chỉ có 8 dòng × 16 byte: bảng 64 byte nằm gọn, bảng 1 KB thì phần lớn lần tra phải chờ flash 5 chu kỳ. Bảng 256 vì vậy gần như không nhanh hơn mà tốn thêm 960 byte. Trên chip không phải chờ flash, bảng 256 nhanh hơn khoảng 20%; khi mở nhật ký chỉ lợi thêm vài ms.
+
 **Khởi động lại liên tục.** Việc xóa lại sector sẵn nằm ở `maintain` (hoặc ở `append` khi thật sự cần chỗ), **không ở `open`**.
 
 | Khởi động lại mỗi giây, cả ngày | Số lần xóa | Tới 100.000 lần |
@@ -657,5 +688,14 @@ Kết quả ngày 26/12/2026, bản cuối của `nor_ring`:
   - Lượt đầu của phần đối chiếu để lọt 5, nên đã thêm `test_cut_header` và thêm trường hợp trong `test_init`, `test_erased_mark`, `test_create_guard`.
   - `create_begin` có hai lớp giữ sector meta mới nhất: chọn sector bắt đầu, và loại sector đó khi tìm. Bỏ riêng lớp thứ hai không đổi hành vi, nên lỗi cài là bỏ cả hai.
 - Trong ctest chỉ chạy 4 trong 120 trạng thái cho mỗi chế độ. Quét đủ thì gọi `test_nor_power <chế độ> <phần> <tổng số phần>`.
+
+Kết quả ngày 27/12/2026, bản giảm CRC khi mở (mục 6, 10):
+
+- CRC mới bằng cách tính từng bit với dữ liệu ngẫu nhiên ở mọi độ dài 0–512 byte và với mọi vector. Ảnh `nor_ring_v1_record48.hex` không đổi.
+- **So vết bản cũ và bản mới:** 568 phần, gồm lượt quét cắt điện đầy đủ. Thứ tự và nội dung đọc, ghi, xóa, kết quả và thông tin của vòng giống hệt ở cả 568 phần, 17.088.392.907 thao tác. 9.389.639 lần cắt thứ nhất, 13.437.481 lần thứ hai, 19.367.790 lần thứ ba, 32.973.399 lượt phục hồi, không lỗi.
+- `test_nor_ring` có thêm ba trường hợp sau khi lượt so vết bắt đầu. Bản cuối được so vết riêng: giống hệt, 1.664.615 thao tác.
+- `ctest`: 126/126 với GCC và Clang, mỗi trình biên dịch một bản thường và một bản ASan + UBSan. Sau khi thêm ba trường hợp trên, chạy lại 7 test liên quan ở cả bốn bản dựng: đạt.
+- Cài 36 lỗi cố ý vào phần sửa: bắt được cả 36. Lượt đầu để lọt 3, nên đã thêm ba trường hợp nói trên.
+- Thời gian mở của bản mới chưa đo trên board.
 
 Chưa làm, thuộc S4B: driver thật, đo thời gian, cắt điện trên chip thật.

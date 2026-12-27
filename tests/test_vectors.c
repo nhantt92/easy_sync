@@ -3,6 +3,7 @@
  * to a product profile and are only counted. */
 #include "easy_sync/wire.h"
 #include "check.h"
+#include "crc_ref.h"
 #include <string.h>
 
 enum { SLAVE = 17, RECORD_BYTES = 48, FRAME_MAX = 256 };
@@ -220,6 +221,8 @@ int main(int argc, char **argv)
         if (i < 3) { p = strchr(p + 1, '"'); CHECK(p != NULL); ++p; }
     }
 
+    for (size_t i = 0; i <= sizeof records; ++i) CHECK(easy_sync_crc32(records, i) == crc_ref(records, i));
+
     unsigned tested = 0, skipped = 0;
     for (p = json; (p = strstr(p, "\"name\"")) != NULL;) {
         char name[64] = {0};
@@ -231,6 +234,7 @@ int main(int argc, char **argv)
         f.n = hex_bytes(value_of(p, "\"hex\""), f.b, sizeof f.b);
         CHECK(f.n == strtoul(value_of(p, "\"len\""), NULL, 10) && f.n >= 4);
         CHECK(crc16(f.b, f.n - 2) == (f.b[f.n - 2] | f.b[f.n - 1] << 8));
+        for (size_t i = 0; i <= f.n; ++i) CHECK(easy_sync_crc32(f.b + i, f.n - i) == crc_ref(f.b + i, f.n - i));
         if (!strncmp(name, "pump_", 5)) ++skipped;
         else if (run(name, &f)) ++tested;
         else { fprintf(stderr, "vector without a test: %s\n", name); return 1; }

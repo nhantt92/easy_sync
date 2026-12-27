@@ -51,4 +51,8 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - Sửa: `create` tính `generation` cả bản meta của thiết bị khác, không xóa sector giữ bản mới nhất trước khi bản "đang tạo" chắc chắn; làm tiếp việc tạo dở thì ghi lại bản đó.
   - Sửa: slot có `seq ≤ acked_seq` không còn bị giết khi không có mốc.
   - Sửa: dấu "không tin được" của slot và lỗi đọc được xóa khi sector đã xóa hoặc bị loại.
+- Giảm thời gian mở nhật ký. Không đổi API, định dạng flash, wire version hay số lần đọc chip:
+  - `easy_sync_crc32` dùng bảng hằng 16 phần tử (64 byte) thay cho tính từng bit.
+  - `nor_ring` không tính CRC cho khối toàn `0xFF`; vẫn đọc đủ ba lần giống nhau.
+  - Thêm test so CRC với cách tính từng bit (`tests/crc_ref.h`) và test đếm số lần đọc khối trắng.
 - Mục 5.2: tách lỗi phần cứng khỏi record hỏng; `append` được xóa tối đa một sector.

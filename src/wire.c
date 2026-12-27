@@ -45,12 +45,21 @@ static int record_bytes_valid(uint16_t record_bytes)
 
 uint32_t easy_sync_crc32(const void *data, size_t length)
 {
+    /* What four steps of the bitwise calculation (polynomial 0xEDB88320) make of each
+     * low nibble. 256 entries are not faster on an STM32F4: 1 KiB does not fit into
+     * the data cache of its flash, 64 bytes do. */
+    static const uint32_t nibble[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu
+    };
     const uint8_t *p = (const uint8_t *)data;
     uint32_t crc = 0xFFFFFFFFu;
     while (length--) {
         crc ^= *p++;
-        for (unsigned bit = 0; bit < 8u; ++bit)
-            crc = (crc & 1u) ? (crc >> 1) ^ 0xEDB88320u : crc >> 1;
+        crc = (crc >> 4) ^ nibble[crc & 15u];
+        crc = (crc >> 4) ^ nibble[crc & 15u];
     }
     return ~crc;
 }

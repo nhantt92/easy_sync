@@ -1,5 +1,6 @@
 #include "easy_sync/wire.h"
 #include "check.h"
+#include "crc_ref.h"
 #include <string.h>
 
 static uint16_t regs[130];
@@ -12,6 +13,23 @@ static void crc_and_limits(void)
     CHECK(easy_sync_max_records(202) == 1 && easy_sync_max_records(203) == 0);
     /* Both identifiers matter, and their order. */
     CHECK(easy_sync_journal_cookie(17, 3) != easy_sync_journal_cookie(3, 17));
+}
+
+/* Every length up to two of the largest slots, at every alignment. */
+static void crc_table(void)
+{
+    static uint8_t b[512 + 4];
+    uint32_t x = 2463534242u;
+    for (unsigned round = 0; round < 40; ++round)
+        for (size_t n = 0; n <= 512; ++n) {
+            uint8_t *p = b + round % 4u;
+            for (size_t i = 0; i < n; ++i) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                p[i] = round < 4 ? 0xFF : round < 8 ? 0 : (uint8_t)(x >> 11);
+            }
+            CHECK(easy_sync_crc32(p, n) == crc_ref(p, n));
+        }
+    for (unsigned v = 0; v < 256; ++v) { b[0] = (uint8_t)v; CHECK(easy_sync_crc32(b, 1) == crc_ref(b, 1)); }
 }
 
 static void status(void)
@@ -211,6 +229,7 @@ static void result(void)
 int main(void)
 {
     crc_and_limits();
+    crc_table();
     status();
     fast_status();
     command();

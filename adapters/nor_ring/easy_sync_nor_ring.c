@@ -13,6 +13,7 @@ typedef easy_sync_nor_ring_t ring_t;
 #define REREADS   16u              /* of a mark that may be unstable */
 #define META_CREATING 1u
 #define META_ACTIVE   2u
+#define BLANK 1u                   /* fetch: in place of a CRC; 0 is a dead block */
 /* Internal: the one erase allowed in this call is used up. */
 #define LATER 100
 
@@ -107,7 +108,8 @@ static void program_commit(ring_t *r, uint32_t addr, int kind, uint32_t value)
     program(r, addr + size(r, kind) - 4u, b, 4);
 }
 /* Reads one block until it is valid, or the same three times in a row. One valid
- * reading is enough: a CRC does not match by accident. */
+ * reading is enough: a CRC does not match by accident. Blank blocks are most of a new
+ * journal. They are read as often as any other, only their CRC is not calculated. */
 static int fetch(ring_t *r, uint32_t addr, int kind)
 {
     uint8_t *b = block(r);
@@ -122,12 +124,15 @@ static int fetch(ring_t *r, uint32_t addr, int kind)
             set_fault(r, addr);
             return FAILED;
         }
-        body = body_ok(b, kind, n);
-        commit = committed(b, n);
-        if (body && commit) return VALID;
-        if (body) { r->seen |= SEEN_BODY; r->seen_seq = get64(b); }
-        if (commit) r->seen |= SEEN_COMMIT;
-        now = is_dead(b, n) ? 0 : easy_sync_crc32(b, n);  /* the rest may be unstable for ever */
+        if (all(b, 0xFF, n)) now = BLANK;
+        else {
+            body = body_ok(b, kind, n);
+            commit = committed(b, n);
+            if (body && commit) return VALID;
+            if (body) { r->seen |= SEEN_BODY; r->seen_seq = get64(b); }
+            if (commit) r->seen |= SEEN_COMMIT;
+            now = is_dead(b, n) ? 0 : easy_sync_crc32(b, n);  /* the rest may be unstable for ever */
+        }
         same = same && now == last ? same + 1u : 1u;
         last = now;
         if (same == 3) return STABLE;

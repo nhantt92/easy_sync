@@ -1485,6 +1485,84 @@ static void test_export(void)
     CHECK(export_all(NOR_DEVICE, NOR_JOURNAL, &seen) == 8);
 }
 
+/* ---- blank blocks ------------------------------------------------------------------------------------ */
+static uint32_t watched;
+static unsigned watched_reads, wrong_read;
+static nor_fault_t watch(nor_op_t op, uint32_t addr)
+{
+    if (op != NOR_READ || addr != watched) return NOR_FINE;
+    return ++watched_reads == wrong_read ? NOR_SILENT : NOR_FINE;
+}
+/* Readings of the block at a while opening. */
+static unsigned reads_at(uint32_t a, unsigned wrong)
+{
+    watched = a;
+    watched_reads = 0;
+    wrong_read = wrong;
+    ring_init();
+    nor.fault = watch;
+    CHECK(ring_open(5) == NOT(OK) && ring_status().newest_seq == 5);
+    nor.fault = NULL;
+    return watched_reads;
+}
+/* Their CRC is not calculated, but one reading is never enough. */
+static void test_blank(void)
+{
+    static const unsigned bytes[] = {0, 1, 31, 55, 56, 59, 60, 63};
+    uint32_t header, mark;
+    unsigned i;
+    ring_new(256, 4, 8);
+    ring_create(NOR_JOURNAL, 0);
+    fill(1, 5);
+    header = log_sector(5);                        /* far from the tail */
+    mark = 3u * 256u + 128u;                       /* in a meta sector not used yet */
+    keep();
+    CHECK(reads_at(header, 0) == 3 && reads_at(mark, 0) == 3);
+    for (i = 1; i <= 3; ++i) {                     /* three times in a row */
+        back();
+        nor.wrong_bit = (long)(i * 100u);
+        CHECK(reads_at(header, i) == i + 3u && reads_at(mark, i) == i + 3u);
+    }
+    nor.wrong_bit = -1;
+    for (i = 0; i < sizeof bytes / sizeof *bytes; ++i) {   /* blank and not blank in turn, wherever the bit is */
+        back();
+        nor.policy = NOR_ALTERNATE;
+        nor_make_unstable(mark + bytes[i], 1);
+        CHECK(reads_at(mark, 0) == 8);
+    }
+    back();
+    nor.policy = NOR_ALTERNATE;
+    nor_make_unstable(mark + 60u, 4);              /* blank and dead in turn */
+    CHECK(reads_at(mark, 0) == 8);
+    back();
+    nor.policy = NOR_ALTERNATE;
+    memset(nor_raw(mark), 0, 64);                  /* dead, whatever the rest reads */
+    nor_make_unstable(mark + 5u, 1);
+    CHECK(reads_at(mark, 0) == 3);
+    /* A blank block holds no body to remove: one erase and its mark, no more. */
+    back();
+    CHECK(ring_open(5) == NOT(OK));
+    {
+        unsigned long programs = nor.programs, erases = nor.erases;
+        CHECK(store.maintain(&ring) == OK && nor.erases == erases + 1u && nor.programs == programs + 1u);
+    }
+    /* Larger slots to their end. */
+    ring_record_bytes = 202;
+    ring_new(1024, 4, 4);
+    ring_create(NOR_JOURNAL, 0);
+    fill(1, 5);
+    keep();
+    for (i = 0; i < 3; ++i) {
+        uint32_t slot = find(5) + 256u;            /* the first blank one of the tail */
+        back();
+        nor.policy = NOR_ALTERNATE;
+        nor_make_unstable(slot + 64u + i * 90u, 1);
+        CHECK(reads_at(slot, 0) == 8);
+    }
+    ring_record_bytes = 48;
+    nor.policy = NOR_RANDOM;
+}
+
 /* test_nor_ring [large] */
 int main(int argc, char **argv)
 {
@@ -1499,7 +1577,7 @@ int main(int argc, char **argv)
     RUN(test_wrap); RUN(test_full); RUN(test_dead_slots); RUN(test_damage);
     RUN(test_bad_sector); RUN(test_brown_out); RUN(test_chip_fault); RUN(test_failed_word); RUN(test_read_errors);
     RUN(test_create); RUN(test_create_guard); RUN(test_export);
-    RUN(test_erased_mark); RUN(test_cut_header); RUN(test_commit_table); RUN(test_fault_reasons); RUN(test_restarts); RUN(test_sizes);
+    RUN(test_erased_mark); RUN(test_cut_header); RUN(test_commit_table); RUN(test_fault_reasons); RUN(test_restarts); RUN(test_sizes); RUN(test_blank);
     puts("nor ring: ok");
     return 0;
 }
