@@ -28,6 +28,22 @@ target_link_libraries(easy_sync_nor_ring PUBLIC easy_sync)
 set_target_properties(easy_sync_nor_ring PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 target_compile_options(easy_sync_nor_ring PRIVATE ${EASY_SYNC_FLAGS})
 
+# Node behind a nanoMODBUS server. Only with the project's own copy:
+# -DEASY_SYNC_NANOMODBUS_DIR=<directory with nanomodbus.c>.
+set(EASY_SYNC_NANOMODBUS_DIR "" CACHE PATH "nanoMODBUS (company fork); empty: no adapter")
+if(EASY_SYNC_NANOMODBUS_DIR)
+  add_library(easy_sync_nanomodbus STATIC EXCLUDE_FROM_ALL adapters/nanomodbus/easy_sync_nanomodbus.c
+              ${EASY_SYNC_NANOMODBUS_DIR}/nanomodbus.c)
+  target_include_directories(easy_sync_nanomodbus PUBLIC adapters/nanomodbus)
+  target_include_directories(easy_sync_nanomodbus SYSTEM PUBLIC ${EASY_SYNC_NANOMODBUS_DIR})
+  target_compile_definitions(easy_sync_nanomodbus PUBLIC NMBS_SERVER_READ_WRITE_REGISTERS_DISABLED
+                             NMBS_CLIENT_DISABLED NMBS_STRERROR_DISABLED)
+  target_link_libraries(easy_sync_nanomodbus PUBLIC easy_sync)
+  set_target_properties(easy_sync_nanomodbus PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+  set_source_files_properties(adapters/nanomodbus/easy_sync_nanomodbus.c PROPERTIES
+                              COMPILE_OPTIONS "${EASY_SYNC_FLAGS}")
+endif()
+
 if(EASY_SYNC_BUILD_TESTS)
   enable_testing()
   foreach(name test_vectors test_wire fuzz_wire)
@@ -89,6 +105,12 @@ if(EASY_SYNC_BUILD_TESTS)
   target_compile_options(test_gw_store PRIVATE ${EASY_SYNC_FLAGS})
   set_target_properties(test_gw_store PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
   add_test(NAME gw_store COMMAND test_gw_store)
+
+  if(EASY_SYNC_NANOMODBUS_DIR)
+    easy_sync_test(test_nanomodbus test_nanomodbus)
+    target_link_libraries(test_nanomodbus PRIVATE easy_sync_nanomodbus)
+    add_test(NAME nanomodbus COMMAND test_nanomodbus ${CMAKE_CURRENT_SOURCE_DIR}/vectors/easy_sync_vectors_v0.4.json)
+  endif()
 
   # Node and master tests run against a journal fixture: first the one in RAM,
   # then the ring on the flash model. Names of the second end in _nor.

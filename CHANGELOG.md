@@ -56,3 +56,4 @@ Phiên bản thư viện theo semver, tách khỏi wire version.
   - `nor_ring` không tính CRC cho khối toàn `0xFF`; vẫn đọc đủ ba lần giống nhau.
   - Thêm test so CRC với cách tính từng bit (`tests/crc_ref.h`) và test đếm số lần đọc khối trắng.
 - Mục 5.2: tách lỗi phần cứng khỏi record hỏng; `append` được xóa tối đa một sector.
+- Thêm `adapters/nanomodbus`: đưa node ra sau server nanoMODBUS theo mục 4.4 và 9. Không sửa lõi, không đổi wire version. Dự án cung cấp nanoMODBUS; CMake chỉ dựng khi có `EASY_SYNC_NANOMODBUS_DIR`.

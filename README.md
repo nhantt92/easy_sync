@@ -6,7 +6,7 @@ Thư viện C99 đồng bộ nhật ký từ node về gateway qua Modbus RTU tr
 - Frame mẫu: `vectors/easy_sync_vectors_v0.4.json`
 - Ảnh flash mẫu của `nor_ring`, định dạng phiên bản 1, record 48 byte: `vectors/nor_ring_v1_record48.hex`. Test không đọc được ảnh này nghĩa là định dạng đã đổi: phải tăng phiên bản định dạng và thêm ảnh mới, không ghi đè ảnh cũ.
 
-Trạng thái: 0.1.0, có codec thanh ghi (`wire.h`, `wire.c`), lõi node (`node.h`, `node.c`) và lõi master cho một node (`master.h`, `master.c`, thiết kế ở `docs/design_s3b.md`). `adapters/nor_ring` là nhật ký trên SPI NOR (thiết kế ở `docs/design_s4.md`), mới chạy trên flash mô phỏng, chưa thử chip thật. Chưa có lập lịch nhiều node, sức khỏe bus và các adapter khác; các backend RAM trong `tests/` chỉ để test.
+Trạng thái: 0.1.0, có codec thanh ghi (`wire.h`, `wire.c`), lõi node (`node.h`, `node.c`) và lõi master cho một node (`master.h`, `master.c`, thiết kế ở `docs/design_s3b.md`). `adapters/nor_ring` là nhật ký trên SPI NOR (thiết kế ở `docs/design_s4.md`), mới chạy trên flash mô phỏng, chưa thử chip thật. `adapters/nanomodbus` nối node với server nanoMODBUS của dự án. Chưa có lập lịch nhiều node và sức khỏe bus; các backend RAM trong `tests/` chỉ để test.
 
 Chạy test trên PC (cần CMake và GCC hoặc Clang):
 
